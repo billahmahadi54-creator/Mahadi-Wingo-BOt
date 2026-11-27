@@ -12,7 +12,7 @@ from telebot.apihelper import ApiTelegramException
 # ==========================================
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
-CHAT_ID = str(ADMIN_ID)
+CHAT_ID = "-1005451749892"
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
 CHECK_INTERVAL = 5  # Time in seconds between API checks
 
@@ -262,12 +262,15 @@ def send_signal_message(target_issue_str, prediction):
         "🔮 YX Trader Ai Prediction"
     )
 
-    sent = bot.send_message(CHAT_ID, message)
-    signal_message_id = sent.message_id
-
-    logging.info(
-        f"SIGNAL SENT -> Period: {period_display} | Prediction: {prediction} | msg_id: {signal_message_id}"
-    )
+    try:
+        sent = bot.send_message(CHAT_ID, message)
+        signal_message_id = sent.message_id
+        logging.info(
+            f"SIGNAL SENT -> Period: {period_display} | Prediction: {prediction} | msg_id: {signal_message_id}"
+        )
+    except ApiTelegramException as e:
+        signal_message_id = None
+        logging.error(f"Failed to send signal to CHAT_ID={CHAT_ID}: {e}")
 
 
 def send_result_message(issue_str, number, actual_result, status):
@@ -299,11 +302,14 @@ def send_result_message(issue_str, number, actual_result, status):
         except ApiTelegramException as e:
             logging.warning(f"Could not edit message: {e}. Sending new message instead.")
 
-    bot.send_message(CHAT_ID, updated_message)
-    logging.info(
-        f"RESULT SENT (new) -> Period: {period_display} | "
-        f"Result: {number} ({actual_result}) | Status: {status}"
-    )
+    try:
+        bot.send_message(CHAT_ID, updated_message)
+        logging.info(
+            f"RESULT SENT (new) -> Period: {period_display} | "
+            f"Result: {number} ({actual_result}) | Status: {status}"
+        )
+    except ApiTelegramException as e:
+        logging.error(f"Failed to send result to CHAT_ID={CHAT_ID}: {e}")
 
 
 # ==========================================
