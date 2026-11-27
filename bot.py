@@ -1,4 +1,3 @@
-import os
 import time
 import logging
 import threading
@@ -12,7 +11,7 @@ from telebot.apihelper import ApiTelegramException
 # ==========================================
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
-CHAT_ID = str(ADMIN_ID)
+CHAT_ID = -1005451749892
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
 CHECK_INTERVAL = 5  # Time in seconds between API checks
 
