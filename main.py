@@ -16,7 +16,7 @@ ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
-CHECK_INTERVAL = 5  # Time in seconds between API checks
+CHECK_INTERVAL = 3  # Fast check interval so 30s results & next signals never lag
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -28,17 +28,22 @@ if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
 
 bot = telebot.TeleBot(BOT_TOKEN)
 
-try:
-    bot.remove_webhook()
-    time.sleep(1)
-    logging.info("Webhook removed successfully.")
-except Exception as wh_err:
-    logging.warning(f"Webhook cleanup warning: {wh_err}")
+
+def cleanup_webhook_safely():
+    try:
+        bot.remove_webhook()
+        time.sleep(1)
+        logging.info("Webhook removed successfully.")
+    except Exception as wh_err:
+        logging.warning(f"Webhook cleanup warning: {wh_err}")
+
+
+cleanup_webhook_safely()
 
 try:
     bot.set_my_commands([
-        types.BotCommand("start", "Start bot & show control buttons"),
-        types.BotCommand("signal", "Send/refresh live signal now"),
+        types.BotCommand("start", "Start bot & unlimited auto signals"),
+        types.BotCommand("signal", "Send live signal right now"),
         types.BotCommand("status", "Show full signal stats & bot status"),
         types.BotCommand("stop", "Pause auto signals"),
     ])
@@ -91,8 +96,8 @@ highest_loss_streak = 0
 # Active chats (private bot chats & groups that interact or exist)
 active_chats = set()
 verified_chats = set()
-if str(ADMIN_ID):
-    active_chats.add(str(ADMIN_ID))
+if str(ADMIN_ID).strip():
+    active_chats.add(str(ADMIN_ID).strip())
 if GROUP_ID and str(GROUP_ID).strip():
     active_chats.add(str(GROUP_ID).strip())
 
@@ -120,9 +125,9 @@ def register_chat(chat_id):
 def get_control_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
-        types.InlineKeyboardButton("▶️ Start Signal", callback_data="start_signal"),
-        types.InlineKeyboardButton("⏸ Stop Signal", callback_data="stop_signal"),
-        types.InlineKeyboardButton("🎯 Get Signal", callback_data="get_signal"),
+        types.InlineKeyboardButton("▶️ Start Auto", callback_data="start_signal"),
+        types.InlineKeyboardButton("⏸ Stop Auto", callback_data="stop_signal"),
+        types.InlineKeyboardButton("🎯 Live Signal", callback_data="get_signal"),
         types.InlineKeyboardButton("📊 Stats & Status", callback_data="check_status"),
     )
     return markup
@@ -371,13 +376,14 @@ def build_result_text(issue_str, number, actual_result, status, pred_text, sig_n
     )
 
 
-def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, quiet_unverified=False):
+def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, quiet_unverified=False, store_msg_id=True):
     cid = str(chat_id).strip()
     message = build_signal_text(target_issue_str, prediction, sig_num)
     try:
         sent = bot.send_message(cid, message, parse_mode="Markdown")
         with state_lock:
-            signal_message_ids[cid] = sent.message_id
+            if store_msg_id:
+                signal_message_ids[cid] = sent.message_id
             verified_chats.add(cid)
         logging.info(
             f"SIGNAL SENT -> Chat: {cid} | Signal #{sig_num} | "
@@ -393,11 +399,8 @@ def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, quiet_un
         return False
 
 
-def send_signal_message(target_issue_str, prediction):
+def broadcast_signal(target_issue_str, prediction):
     global total_signals
-
-    if not signals_enabled:
-        return
 
     with state_lock:
         total_signals += 1
@@ -408,16 +411,14 @@ def send_signal_message(target_issue_str, prediction):
 
     for cid in chats_snapshot:
         quiet = (cid not in verified_snapshot)
-        send_signal_to_chat(cid, target_issue_str, prediction, sig_num, quiet_unverified=quiet)
+        send_signal_to_chat(cid, target_issue_str, prediction, sig_num, quiet_unverified=quiet, store_msg_id=True)
 
 
-def send_result_message(issue_str, number, actual_result, status):
+def broadcast_result(issue_str, number, actual_result, status, pred_text, sig_num):
     with state_lock:
-        sig_num = total_signals
         chats_snapshot = list(active_chats)
         verified_snapshot = set(verified_chats)
         msg_map = dict(signal_message_ids)
-        pred_text = pending_prediction
 
     updated_message = build_result_text(issue_str, number, actual_result, status, pred_text, sig_num)
 
@@ -437,14 +438,14 @@ def send_result_message(issue_str, number, actual_result, status):
                 )
                 continue
             except ApiTelegramException as e:
-                logging.warning(f"Could not edit message in Chat {cid}: {e}. Sending new message.")
+                logging.warning(f"Could not edit message in Chat {cid}: {e}. Sending new result message.")
 
         try:
             bot.send_message(cid, updated_message, parse_mode="Markdown")
             with state_lock:
                 verified_chats.add(cid)
             logging.info(
-                f"RESULT SENT (new) -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
+                f"RESULT SENT -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
                 f"Result: {number} ({actual_result}) | Status: {status}"
             )
         except ApiTelegramException as e:
@@ -454,9 +455,8 @@ def send_result_message(issue_str, number, actual_result, status):
                 logging.warning(f"Could not send result to Chat {cid}: {e}")
 
 
-def trigger_immediate_signal(chat_id):
-    global target_issue, pending_prediction, last_processed_issue, last_history_count
-
+def send_instant_snapshot(chat_id):
+    """Send current/next period signal to a requesting chat without resetting auto-loop state."""
     cid = str(chat_id).strip()
     register_chat(cid)
 
@@ -465,19 +465,15 @@ def trigger_immediate_signal(chat_id):
         bot.send_message(cid, "⚠️ API থেকে এখন ডেটা পাওয়া যাচ্ছে না, একটু পর আবার চেষ্টা করুন।")
         return
 
-    with state_lock:
-        last_history_count = len(history)
-        issue_number, number = history[-1]
-        if not target_issue or not pending_prediction:
-            last_processed_issue = issue_number
-            numbers = [n for _, n in history]
-            target_issue = get_next_issue_str(issue_number)
-            pending_prediction = analyze_patterns(numbers)
-        cur_target = target_issue
-        cur_pred = pending_prediction
-        cur_sig_num = max(1, total_signals)
+    issue_number, _ = history[-1]
+    next_issue = get_next_issue_str(issue_number)
+    numbers = [n for _, n in history]
+    pred = analyze_patterns(numbers)
 
-    ok = send_signal_to_chat(cid, cur_target, cur_pred, cur_sig_num, quiet_unverified=False)
+    with state_lock:
+        cur_sig_num = total_signals if total_signals > 0 else 1
+
+    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, quiet_unverified=False, store_msg_id=False)
     if not ok:
         bot.send_message(
             cid,
@@ -487,16 +483,16 @@ def trigger_immediate_signal(chat_id):
 
 def build_full_status_text():
     with state_lock:
-        active_flag = "ON" if signals_enabled else "OFF"
+        active_flag = "ON (Unlimited)" if signals_enabled else "OFF"
         l_issue = last_processed_issue or "N/A"
         t_issue = target_issue or "N/A"
         h_count = last_history_count
         v_list = ", ".join(sorted(verified_chats)) if verified_chats else "None yet"
 
     return (
-        f"✅ *Bot Status:* Active (Auto Signal: *{active_flag}*)\n"
-        f"📡 Last Issue: `{l_issue}`\n"
-        f"🎯 Target Issue: `{t_issue}`\n"
+        f"✅ *Bot Status:* Active | Auto Signal: *{active_flag}*\n"
+        f"📡 Last Completed Issue: `{l_issue}`\n"
+        f"🎯 Active Target Period: `{t_issue}`\n"
         f"📊 Latest results from API: *{h_count}*\n"
         f"💬 Connected Chats: `{v_list}`\n\n"
         + format_stats_block()
@@ -516,14 +512,14 @@ def handle_start(message):
 
     text = (
         "🤖 *YX Trader Ai Signal Bot* চালু আছে!\n\n"
-        "এই চ্যাট ও যুক্ত গ্রুপে অটোমেটিক WinGo 30S সিগন্যাল যাবে।\n"
+        "এই চ্যাট ও যুক্ত গ্রুপে *আনলিমিটেড* অটো WinGo 30S সিগন্যাল ও WIN/LOSS রেজাল্ট চলতে থাকবে।\n"
         "বাটন বা কমান্ড ব্যবহার করুন:\n"
-        "• `/signal` — সাথে সাথে সিগন্যাল আনুন\n"
+        "• `/signal` — সাথে সাথে সিগন্যাল দেখুন\n"
         "• `/status` — টোটাল সিগন্যাল, উইন/লস ও স্ট্রিক দেখুন\n"
         "• `/stop` — অটো সিগন্যাল বিরতি দিন"
     )
     bot.reply_to(message, text, parse_mode="Markdown", reply_markup=get_control_markup())
-    trigger_immediate_signal(message.chat.id)
+    send_instant_snapshot(message.chat.id)
 
 
 @bot.message_handler(commands=["signal"])
@@ -532,7 +528,7 @@ def handle_signal_cmd(message):
     register_chat(message.chat.id)
     with state_lock:
         signals_enabled = True
-    trigger_immediate_signal(message.chat.id)
+    send_instant_snapshot(message.chat.id)
 
 
 @bot.message_handler(commands=["stop"])
@@ -543,7 +539,7 @@ def handle_stop_cmd(message):
         signals_enabled = False
     bot.reply_to(
         message,
-        "⏸ অটো সিগন্যাল সাময়িকভাবে বন্ধ করা হয়েছে। আবার চালু করতে `/start` বা নিচের বাটন চাপুন।",
+        "⏸ অটো সিগন্যাল সাময়িকভাবে বন্ধ করা হয়েছে। আবার আনলিমিটেড চালু করতে `/start` বা `▶️ Start Auto` চাপুন।",
         parse_mode="Markdown",
         reply_markup=get_control_markup()
     )
@@ -568,16 +564,15 @@ def handle_new_member(message):
             bot.send_message(
                 message.chat.id,
                 "🤖 ধন্যবাদ! এই গ্রুপে *YX Trader Ai Signal Bot* যুক্ত হয়েছে।\n"
-                "নিচের বাটন দিয়ে সিগন্যাল ও স্ট্যাটস কন্ট্রোল করতে পারেন:",
+                "এখানে আনলিমিটেড সিগন্যাল ও WIN/LOSS রেজাল্ট আসবে:",
                 parse_mode="Markdown",
                 reply_markup=get_control_markup()
             )
-            trigger_immediate_signal(message.chat.id)
+            send_instant_snapshot(message.chat.id)
 
 
 @bot.message_handler(func=lambda msg: True, content_types=["text"])
 def handle_any_group_or_private_message(message):
-    # Ensure any chat where the bot receives a message is registered
     if message.chat and message.chat.id is not None:
         cid = str(message.chat.id).strip()
         if cid:
@@ -595,20 +590,20 @@ def handle_callback_buttons(call):
         if call.data == "start_signal":
             with state_lock:
                 signals_enabled = True
-            bot.answer_callback_query(call.id, "▶️ সিগন্যাল চালু করা হয়েছে!")
-            trigger_immediate_signal(chat_id)
+            bot.answer_callback_query(call.id, "▶️ আনলিমিটেড অটো সিগন্যাল চালু!")
+            send_instant_snapshot(chat_id)
 
         elif call.data == "stop_signal":
             with state_lock:
                 signals_enabled = False
             bot.answer_callback_query(call.id, "⏸ সিগন্যাল বন্ধ করা হয়েছে!")
-            bot.send_message(chat_id, "⏸ সিগন্যাল পাঠানো বন্ধ রাখা হয়েছে।", reply_markup=get_control_markup())
+            bot.send_message(chat_id, "⏸ অটো সিগন্যাল বন্ধ রাখা হয়েছে।", reply_markup=get_control_markup())
 
         elif call.data == "get_signal":
             with state_lock:
                 signals_enabled = True
             bot.answer_callback_query(call.id, "🎯 লাইভ সিগন্যাল পাঠানো হচ্ছে...")
-            trigger_immediate_signal(chat_id)
+            send_instant_snapshot(chat_id)
 
         elif call.data == "check_status":
             bot.answer_callback_query(call.id, "📊 স্ট্যাটস আপডেট হচ্ছে...")
@@ -632,78 +627,87 @@ def start_telegram_polling():
                 allowed_updates=["message", "callback_query", "chat_member", "my_chat_member"]
             )
         except ApiTelegramException as e:
-            logging.error(f"Telegram polling error: {e}. Retrying in 5s...")
-            time.sleep(5)
+            err_str = str(e)
+            if "409" in err_str or "conflict" in err_str.lower():
+                logging.warning("Telegram 409 conflict detected; waiting 12s before re-syncing...")
+                time.sleep(12)
+                cleanup_webhook_safely()
+            else:
+                logging.error(f"Telegram polling error: {e}. Retrying in 5s...")
+                time.sleep(5)
         except Exception as e:
             logging.error(f"Polling unexpected error: {e}. Retrying in 5s...")
             time.sleep(5)
 
 
 # ==========================================
-# MAIN AUTOMATION LOOP
+# MAIN UNLIMITED AUTOMATION LOOP
 # ==========================================
 
 def run_auto_system():
     global last_processed_issue, pending_prediction, target_issue, last_history_count
 
-    logging.info("Auto Win/Loss System started monitoring API with Pattern Engine...")
+    logging.info("Unlimited Auto Win/Loss System started monitoring API...")
 
     while True:
         try:
+            with state_lock:
+                is_enabled = signals_enabled
+
+            if not is_enabled:
+                time.sleep(CHECK_INTERVAL)
+                continue
+
             history = fetch_history()
 
             if history:
                 issue_number, number = history[-1]
+                numbers = [n for _, n in history]
+                next_issue = get_next_issue_str(issue_number)
 
                 with state_lock:
                     last_history_count = len(history)
                     is_first = (target_issue is None)
                     is_new_issue = (issue_number != last_processed_issue)
+                    cur_target = target_issue
+                    cur_pred = pending_prediction
+                    cur_sig_num = total_signals
 
                 if is_first:
-                    numbers = [n for _, n in history]
-                    next_issue = get_next_issue_str(issue_number)
                     pred = analyze_patterns(numbers)
-
                     with state_lock:
                         last_processed_issue = issue_number
                         target_issue = next_issue
                         pending_prediction = pred
 
-                    logging.info(f"Analysis on latest {len(numbers)} results from API")
-                    send_signal_message(next_issue, pred)
+                    logging.info(f"Initial signal -> Last: {issue_number} | Target: {next_issue} | Pred: {pred}")
+                    broadcast_signal(next_issue, pred)
 
                 elif is_new_issue:
-                    with state_lock:
-                        last_processed_issue = issue_number
-                        cur_target = target_issue
-                        cur_pred = pending_prediction
-
                     current_issue_num = issue_to_int(issue_number)
                     target_issue_num = issue_to_int(cur_target)
 
-                    if (
-                        current_issue_num is not None
-                        and target_issue_num is not None
-                        and current_issue_num >= target_issue_num
+                    # Evaluate result when new issue arrives
+                    if cur_pred is not None and (
+                        target_issue_num is None
+                        or current_issue_num is None
+                        or current_issue_num >= target_issue_num
                     ):
                         actual_result = determine_big_small(number)
                         is_win = (cur_pred == actual_result)
                         status = "✅ WIN" if is_win else "❌ LOSS"
                         record_outcome(is_win)
+                        broadcast_result(issue_number, number, actual_result, status, cur_pred, cur_sig_num)
 
-                        send_result_message(issue_number, number, actual_result, status)
+                    # Always generate & broadcast unlimited next period signal
+                    pred = analyze_patterns(numbers)
+                    with state_lock:
+                        last_processed_issue = issue_number
+                        target_issue = next_issue
+                        pending_prediction = pred
 
-                        numbers = [n for _, n in history]
-                        next_issue = get_next_issue_str(issue_number)
-                        pred = analyze_patterns(numbers)
-
-                        with state_lock:
-                            target_issue = next_issue
-                            pending_prediction = pred
-
-                        logging.info(f"Analysis on latest {len(numbers)} results from API")
-                        send_signal_message(next_issue, pred)
+                    logging.info(f"Next unlimited signal -> Completed: {issue_number} | Target: {next_issue} | Pred: {pred}")
+                    broadcast_signal(next_issue, pred)
 
         except ApiTelegramException as tele_err:
             logging.error(f"Telegram API Exception: {tele_err}")
