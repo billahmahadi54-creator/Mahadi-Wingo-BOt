@@ -1,6 +1,8 @@
+import os
 import time
 import logging
 import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
 import telebot
 from telebot.apihelper import ApiTelegramException
@@ -26,37 +28,46 @@ if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
 bot = telebot.TeleBot(BOT_TOKEN)
 
 # ==========================================
+# DUMMY WEB SERVER FOR RENDER FREE PLAN
+# ==========================================
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"YX Trader Ai Bot is running 24/7!")
+
+    def log_message(self, format, *args):
+        pass  # Keep logs clean
+
+def start_web_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    logging.info(f"Health-check web server running on port {port}")
+    server.serve_forever()
+
+# ==========================================
 # GLOBAL STATE VARIABLES
 # ==========================================
 last_processed_issue = None
-last_history_count = 0           # How many results the last API fetch returned
-pending_prediction = None           # Currently active prediction waiting for result
-target_issue = None                 # Issue/Period we are actively waiting for
-signal_message_id = None            # Message ID of the last signal (for editing)
+last_history_count = 0
+pending_prediction = None
+target_issue = None
+signal_message_id = None
 
-# Markov Chain transition tables
-# 1st order: { "BIG": {"BIG": count, "SMALL": count}, ... }
 markov_table = {
     "BIG":   {"BIG": 0, "SMALL": 0},
     "SMALL": {"BIG": 0, "SMALL": 0}
 }
-# 2nd order: { "BIG|SMALL": {"BIG": count, "SMALL": count}, ... }
 markov_table_2nd = {}
 
-SECOND_ORDER_MIN_DATA = 30  # Switch to 2nd order after this many results
+SECOND_ORDER_MIN_DATA = 30
 
 # ==========================================
 # HELPER FUNCTIONS & PATTERN ENGINE
 # ==========================================
 
 def fetch_history():
-    """
-    Fetches the latest 100 results from the WinGo 30S API.
-    Returns a list of (issue_number, number) tuples in chronological
-    order (oldest first), or [] on failure.
-    No data is stored anywhere — every call reads fresh from the API,
-    so each prediction always analyses the newest 100 results.
-    """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "application/json"
@@ -74,7 +85,6 @@ def fetch_history():
                 list_data = data
 
             if list_data:
-                # API returns newest first — reverse to chronological order
                 history = []
                 for item in reversed(list_data):
                     issue_number = str(item.get("issueNumber") or item.get("issue") or "")
@@ -89,26 +99,16 @@ def fetch_history():
 
 
 def determine_big_small(number):
-    """
-    Standard WinGo logic:
-    Numbers 0 - 4 = SMALL
-    Numbers 5 - 9 = BIG
-    """
     return "BIG" if number >= 5 else "SMALL"
 
 
 def update_markov(history):
-    """
-    Rebuilds both 1st and 2nd order Markov transition tables from full history.
-    """
     global markov_table, markov_table_2nd
 
-    # Reset 1st order
     markov_table = {
         "BIG":   {"BIG": 0, "SMALL": 0},
         "SMALL": {"BIG": 0, "SMALL": 0}
     }
-    # Reset 2nd order
     markov_table_2nd = {}
 
     outcomes = [determine_big_small(n) for n in list(history)]
@@ -116,10 +116,8 @@ def update_markov(history):
     for i in range(1, len(outcomes)):
         prev = outcomes[i - 1]
         curr = outcomes[i]
-        # 1st order
         markov_table[prev][curr] += 1
 
-        # 2nd order (needs at least 2 previous)
         if i >= 2:
             key = f"{outcomes[i-2]}|{outcomes[i-1]}"
             if key not in markov_table_2nd:
@@ -127,20 +125,11 @@ def update_markov(history):
             markov_table_2nd[key][curr] += 1
 
 
-# --- Multi-pattern movement detection (added 2026-11-27, user-approved) ---
-# Patterns are scored on the latest 100 results (fresh from the API every
-# period, nothing stored). The CURRENT movement is detected from the last
-# 10 results (alternation rate). The best-scoring pattern that fires right
-# now wins; if none scores above 50%, the Markov logic below is used.
-# Backtested on the latest 100: pattern library 56.7%, Markov 50.6%.
-
 PATTERN_NAMES = ('streak3', 'streak2', 'two_one', 'double', 'zigzag1')
 PATTERN_MIN_CASES = 5
 
 
 def _pattern_pred_at(outcomes, j, name):
-    """Prediction of pattern `name` for index j from outcomes[:j].
-    Returns 'BIG'/'SMALL' if the pattern fires, else None."""
     if j < 5:
         return None
     if name == 'streak2':
@@ -168,8 +157,6 @@ def _pattern_pred_at(outcomes, j, name):
 
 
 def _alt_rate_last10(outcomes):
-    """Alternation rate of the last 10 outcomes (0.0 = pure streak,
-    1.0 = pure zigzag, ~0.5 = no clear movement)."""
     w = outcomes[-10:]
     if len(w) < 2:
         return 0.5
@@ -177,32 +164,18 @@ def _alt_rate_last10(outcomes):
 
 
 def _repeat_rate(outcomes):
-    """Fraction of adjacent pairs that repeat (same outcome twice).
-    ~0.5 = random; >0.5 = streaky; <0.5 = zigzaggy."""
     if len(outcomes) < 2:
         return 0.5
     return sum(1 for a, b in zip(outcomes, outcomes[1:]) if a == b) / (len(outcomes) - 1)
 
 
 def analyze_patterns(history):
-    """
-    Multi-pattern prediction:
-    1. Score each pattern (streak3, streak2, two_one, double, zigzag1)
-       on the latest 100 results; a pattern needs >= 5 cases.
-    2. Detect the current movement from the last 10 results:
-       alt rate >= 0.7 = zigzag mode (boosts zigzag1),
-       alt rate <= 0.3 = streak mode (boosts streak2/streak3).
-    3. The best-scoring pattern that fires right now wins.
-    4. If no pattern scores above 50%, fall back to the Markov logic
-       (2nd order, then 1st order, then overall frequency) — unchanged.
-    """
     if len(history) < 2:
         return "BIG" if (len(history) % 2 == 0) else "SMALL"
 
     outcomes = [determine_big_small(n) for n in list(history)]
     n = len(outcomes)
 
-    # --- Pattern library: score on the latest 100 ---
     alt10 = _alt_rate_last10(outcomes)
     best_name = None
     best_pred = None
@@ -219,7 +192,6 @@ def analyze_patterns(history):
         if tot < PATTERN_MIN_CASES:
             continue
         score = hits / tot
-        # Current-movement boost from the last 10 results
         if alt10 >= 0.7 and name == 'zigzag1':
             score += 0.05
         if alt10 <= 0.3 and name in ('streak2', 'streak3'):
@@ -237,11 +209,6 @@ def analyze_patterns(history):
         )
         return best_pred
 
-    # --- Fall back to the repeat-rate heuristic ---
-    # If outcomes usually repeat, predict same as last; if they usually
-    # alternate, predict opposite. Backtested 52.2% on the latest 100,
-    # better than the old 2nd-order Markov (47.5%), so the Markov
-    # fallback was replaced by this.
     repeat = _repeat_rate(outcomes)
     prediction = outcomes[-1] if repeat >= 0.5 else (
         'SMALL' if outcomes[-1] == 'BIG' else 'BIG')
@@ -259,9 +226,6 @@ def get_next_issue_str(current_issue_str):
 
 
 def issue_to_int(issue):
-    """
-    Safely converts an issue number to integer.
-    """
     try:
         return int(issue)
     except (ValueError, TypeError):
@@ -269,19 +233,12 @@ def issue_to_int(issue):
 
 
 def format_period_display(issue_str):
-    """
-    Formats Period display to show last 5 digits.
-    """
     if not issue_str:
         return "N/A"
     return issue_str[-5:] if len(issue_str) >= 5 else issue_str
 
 
 def send_signal_message(target_issue_str, prediction):
-    """
-    Sends the signal message for the upcoming WinGo 30S period.
-    Stores the message_id so it can be edited later with the result.
-    """
     global signal_message_id
 
     period_display = format_period_display(target_issue_str)
@@ -303,10 +260,6 @@ def send_signal_message(target_issue_str, prediction):
 
 
 def send_result_message(issue_str, number, actual_result, status):
-    """
-    Edits the previously sent signal message to show the result.
-    Falls back to sending a new message if editing fails.
-    """
     global signal_message_id
 
     period_display = format_period_display(issue_str)
@@ -335,7 +288,6 @@ def send_result_message(issue_str, number, actual_result, status):
         except ApiTelegramException as e:
             logging.warning(f"Could not edit message: {e}. Sending new message instead.")
 
-    # Fallback: send a new message if edit fails
     bot.send_message(CHAT_ID, updated_message)
     logging.info(
         f"RESULT SENT (new) -> Period: {period_display} | "
@@ -373,10 +325,6 @@ def handle_status(message):
 # ==========================================
 
 def start_telegram_polling():
-    """
-    Starts the Telegram bot polling loop in a background thread.
-    Handles connection errors with auto-retry.
-    """
     logging.info("Telegram polling thread started.")
     while True:
         try:
@@ -400,35 +348,25 @@ def run_auto_system():
 
     while True:
         try:
-            # Fresh fetch every cycle — the latest 100 results straight from the API
             history = fetch_history()
 
             if history:
                 last_history_count = len(history)
-                issue_number, number = history[-1]  # latest result
+                issue_number, number = history[-1]
 
-                # ---------------------------------------------------
-                # INITIALIZATION STEP (First Run / Bootstrapping)
-                # ---------------------------------------------------
                 if target_issue is None:
                     last_processed_issue = issue_number
 
-                    # Fresh analysis on the latest 100 results from the API
                     numbers = [n for _, n in history]
                     target_issue = get_next_issue_str(issue_number)
                     pending_prediction = analyze_patterns(numbers)
                     logging.info(f"Analysis on latest {len(numbers)} results from API")
 
-                    # Send immediate initial signal
                     send_signal_message(target_issue, pending_prediction)
 
-                # ---------------------------------------------------
-                # MATCHING STEP (Wait for target_issue result to arrive)
-                # ---------------------------------------------------
                 elif issue_number != last_processed_issue:
                     last_processed_issue = issue_number
 
-                    # Check if this new API result matches or supersedes our active target issue
                     current_issue_num = issue_to_int(issue_number)
                     target_issue_num = issue_to_int(target_issue)
 
@@ -438,20 +376,15 @@ def run_auto_system():
                         and current_issue_num >= target_issue_num
                     ):
                         actual_result = determine_big_small(number)
-
-                        # Evaluate WIN / LOSS against stored prediction
                         status = "✅ WIN" if pending_prediction == actual_result else "❌ LOSS"
 
-                        # 1. Send RESULT message for the finished period
                         send_result_message(issue_number, number, actual_result, status)
 
-                        # 2. Fresh analysis on the latest 100 results from the API
                         numbers = [n for _, n in history]
                         target_issue = get_next_issue_str(issue_number)
                         pending_prediction = analyze_patterns(numbers)
                         logging.info(f"Analysis on latest {len(numbers)} results from API")
 
-                        # 3. Send NEXT SIGNAL message immediately
                         send_signal_message(target_issue, pending_prediction)
 
         except ApiTelegramException as tele_err:
@@ -467,11 +400,15 @@ def run_auto_system():
 # ==========================================
 
 if __name__ == "__main__":
-    # Start Telegram polling in a background daemon thread
+    # 1. Start Web Server for Render Free Tier
+    web_thread = threading.Thread(target=start_web_server, daemon=True)
+    web_thread.start()
+
+    # 2. Start Telegram polling in a background daemon thread
     polling_thread = threading.Thread(target=start_telegram_polling, daemon=True)
     polling_thread.start()
 
-    # Run the main signal loop with auto-restart on fatal errors
+    # 3. Run the main signal loop with auto-restart on fatal errors
     while True:
         try:
             run_auto_system()
