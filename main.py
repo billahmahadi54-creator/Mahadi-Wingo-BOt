@@ -12,7 +12,13 @@ from telebot.apihelper import ApiTelegramException
 # ==========================================
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
-CHAT_ID = "-1005451749892"
+GROUP_ID = "-1005451749892"
+
+# Send signals & results to BOTH private bot chat and group chat
+TARGET_CHATS = [str(ADMIN_ID)]
+if GROUP_ID and str(GROUP_ID) not in TARGET_CHATS:
+    TARGET_CHATS.append(str(GROUP_ID))
+
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
 CHECK_INTERVAL = 5  # Time in seconds between API checks
 
@@ -64,7 +70,7 @@ last_processed_issue = None
 last_history_count = 0
 pending_prediction = None
 target_issue = None
-signal_message_id = None
+signal_message_ids = {}  # {chat_id: message_id}
 
 markov_table = {
     "BIG":   {"BIG": 0, "SMALL": 0},
@@ -250,8 +256,9 @@ def format_period_display(issue_str):
 
 
 def send_signal_message(target_issue_str, prediction):
-    global signal_message_id
+    global signal_message_ids
 
+    signal_message_ids = {}
     period_display = format_period_display(target_issue_str)
 
     message = (
@@ -262,19 +269,20 @@ def send_signal_message(target_issue_str, prediction):
         "🔮 YX Trader Ai Prediction"
     )
 
-    try:
-        sent = bot.send_message(CHAT_ID, message)
-        signal_message_id = sent.message_id
-        logging.info(
-            f"SIGNAL SENT -> Period: {period_display} | Prediction: {prediction} | msg_id: {signal_message_id}"
-        )
-    except ApiTelegramException as e:
-        signal_message_id = None
-        logging.error(f"Failed to send signal to CHAT_ID={CHAT_ID}: {e}")
+    for chat_id in TARGET_CHATS:
+        try:
+            sent = bot.send_message(chat_id, message)
+            signal_message_ids[chat_id] = sent.message_id
+            logging.info(
+                f"SIGNAL SENT -> Chat: {chat_id} | Period: {period_display} | "
+                f"Prediction: {prediction} | msg_id: {sent.message_id}"
+            )
+        except ApiTelegramException as e:
+            logging.error(f"Failed to send signal to Chat {chat_id}: {e}")
 
 
 def send_result_message(issue_str, number, actual_result, status):
-    global signal_message_id
+    global signal_message_ids
 
     period_display = format_period_display(issue_str)
 
@@ -287,29 +295,31 @@ def send_result_message(issue_str, number, actual_result, status):
         "🔮 YX Trader Ai Prediction"
     )
 
-    if signal_message_id:
+    for chat_id in TARGET_CHATS:
+        msg_id = signal_message_ids.get(chat_id)
+        if msg_id:
+            try:
+                bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    text=updated_message
+                )
+                logging.info(
+                    f"RESULT EDITED -> Chat: {chat_id} | Period: {period_display} | "
+                    f"Result: {number} ({actual_result}) | Status: {status}"
+                )
+                continue
+            except ApiTelegramException as e:
+                logging.warning(f"Could not edit message in Chat {chat_id}: {e}. Sending new message.")
+
         try:
-            bot.edit_message_text(
-                chat_id=CHAT_ID,
-                message_id=signal_message_id,
-                text=updated_message
-            )
+            bot.send_message(chat_id, updated_message)
             logging.info(
-                f"RESULT EDITED -> Period: {period_display} | "
+                f"RESULT SENT (new) -> Chat: {chat_id} | Period: {period_display} | "
                 f"Result: {number} ({actual_result}) | Status: {status}"
             )
-            return
         except ApiTelegramException as e:
-            logging.warning(f"Could not edit message: {e}. Sending new message instead.")
-
-    try:
-        bot.send_message(CHAT_ID, updated_message)
-        logging.info(
-            f"RESULT SENT (new) -> Period: {period_display} | "
-            f"Result: {number} ({actual_result}) | Status: {status}"
-        )
-    except ApiTelegramException as e:
-        logging.error(f"Failed to send result to CHAT_ID={CHAT_ID}: {e}")
+            logging.error(f"Failed to send result to Chat {chat_id}: {e}")
 
 
 # ==========================================
@@ -359,7 +369,7 @@ def start_telegram_polling():
 # ==========================================
 
 def run_auto_system():
-    global last_processed_issue, pending_prediction, target_issue, signal_message_id, last_history_count
+    global last_processed_issue, pending_prediction, target_issue, signal_message_ids, last_history_count
 
     logging.info("Auto Win/Loss System started monitoring API with Pattern Engine...")
 
