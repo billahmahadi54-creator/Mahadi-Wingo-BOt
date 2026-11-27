@@ -14,16 +14,26 @@ BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 CHAT_ID = str(ADMIN_ID)
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
-CHECK_INTERVAL = 5
+CHECK_INTERVAL = 5  # Time in seconds between API checks
 
+# Configure Logging
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
 
+# Initialize Bot & Remove Any Active Webhook (Prevents 409 Conflict)
 if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
     raise RuntimeError("Set BOT_TOKEN in this file using a NEW token from @BotFather.")
+
 bot = telebot.TeleBot(BOT_TOKEN)
+
+try:
+    bot.remove_webhook()
+    time.sleep(1)
+    logging.info("Webhook removed successfully.")
+except Exception as wh_err:
+    logging.warning(f"Webhook cleanup warning: {wh_err}")
 
 
 # ==========================================
@@ -37,7 +47,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"YX Trader Ai Bot is running 24/7!")
 
     def log_message(self, format, *args):
-        pass
+        pass  # Keep logs clean
 
 
 def start_web_server():
@@ -329,7 +339,7 @@ def start_telegram_polling():
     logging.info("Telegram polling thread started.")
     while True:
         try:
-            bot.infinity_polling(timeout=10, long_polling_timeout=5)
+            bot.infinity_polling(timeout=10, long_polling_timeout=5, skip_pending=True)
         except ApiTelegramException as e:
             logging.error(f"Telegram polling error: {e}. Retrying in 5s...")
             time.sleep(5)
