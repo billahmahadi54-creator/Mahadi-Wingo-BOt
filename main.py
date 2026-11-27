@@ -9,11 +9,16 @@ from telebot import types
 from telebot.apihelper import ApiTelegramException
 
 # ==========================================
-# CONFIGURATION
+# CONFIGURATION (PRIVATE CHANNEL SET)
 # ==========================================
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
+
+# Private channel invite link & numeric channel ID (-100xxxxxxxxxx)
+FORCE_CHANNEL_URL = "https://t.me/+KiTyaxnZGzs5NTNl"
+FORCE_CHANNEL_ID = ""  # Put your private channel's -100xxxxxxxxxx ID here once known (bot must be Admin in channel)
+ENABLE_CHANNEL_LOCK = True
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
 CHECK_INTERVAL = 3
@@ -26,14 +31,14 @@ logging.basicConfig(
 if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
     raise RuntimeError("Set BOT_TOKEN in this file using a NEW token from @BotFather.")
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
 
 
 def cleanup_webhook_safely():
     try:
-        bot.remove_webhook()
+        bot.remove_webhook(drop_pending_updates=True)
         time.sleep(1)
-        logging.info("Webhook removed successfully.")
+        logging.info("Webhook removed and pending updates cleared.")
     except Exception as wh_err:
         logging.warning(f"Webhook cleanup warning: {wh_err}")
 
@@ -42,10 +47,11 @@ cleanup_webhook_safely()
 
 try:
     bot.set_my_commands([
-        types.BotCommand("start", "Start bot & unlimited auto signals"),
-        types.BotCommand("signal", "Send live signal right now"),
-        types.BotCommand("status", "Show full signal stats & bot status"),
-        types.BotCommand("stop", "Pause auto signals"),
+        types.BotCommand("start", "Start bot & verify channel access"),
+        types.BotCommand("signal", "Get live WinGo 30S signal now"),
+        types.BotCommand("status", "View stats, streaks & win rate"),
+        types.BotCommand("mode", "Switch ZigZag / Trend / Flow / Markov"),
+        types.BotCommand("stop", "Pause unlimited auto signals"),
     ])
     logging.info("Bot slash commands registered.")
 except Exception as cmd_err:
@@ -53,12 +59,12 @@ except Exception as cmd_err:
 
 
 # ==========================================
-# WEB SERVER FOR RENDER PORT BINDING
+# WEB SERVER & 24/7 SELF-KEEPALIVE
 # ==========================================
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-type", "text/plain")
+        self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
         self.wfile.write(b"Mahadi NX DRK Bot is running 24/7!")
 
@@ -73,6 +79,19 @@ def start_web_server():
     server.serve_forever()
 
 
+def start_self_keepalive():
+    """Light internal ping every 4 minutes to keep service warm alongside UptimeRobot."""
+    port = int(os.environ.get("PORT", 10000))
+    url = f"http://127.0.0.1:{port}/"
+    time.sleep(20)
+    while True:
+        try:
+            requests.get(url, timeout=5)
+        except Exception:
+            pass
+        time.sleep(240)
+
+
 # ==========================================
 # GLOBAL STATE & STATS VARIABLES
 # ==========================================
@@ -83,6 +102,9 @@ pending_prediction = None
 target_issue = None
 signal_message_ids = {}  # {chat_id: message_id}
 signals_enabled = True
+
+# Market mode: "AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"
+forced_market_mode = "AUTO"
 active_market_mode = "AUTO"
 
 # Signal & streak statistics
@@ -94,7 +116,11 @@ current_loss_streak = 0
 highest_win_streak = 0
 highest_loss_streak = 0
 
-# Active chats (private bot chats & groups)
+# Verified users & active chats
+verified_users = set()
+if ADMIN_ID:
+    verified_users.add(int(ADMIN_ID))
+
 active_chats = set()
 verified_chats = set()
 if str(ADMIN_ID).strip():
@@ -104,7 +130,100 @@ if GROUP_ID and str(GROUP_ID).strip():
 
 
 # ==========================================
-# HELPER FUNCTIONS & 4-MARKET PATTERN ENGINE
+# PRIVATE CHANNEL LOCK & VERIFICATION HELPERS
+# ==========================================
+
+def is_channel_id_ready():
+    if not ENABLE_CHANNEL_LOCK:
+        return False
+    cid = str(FORCE_CHANNEL_ID or "").strip()
+    return bool(cid) and (cid.startswith("-100") or cid.startswith("@"))
+
+
+def check_user_in_channel(user_id):
+    if int(user_id) == int(ADMIN_ID):
+        return True
+    if not ENABLE_CHANNEL_LOCK:
+        return True
+    if not is_channel_id_ready():
+        with state_lock:
+            verified_users.add(int(user_id))
+        return True
+
+    ch_id = str(FORCE_CHANNEL_ID).strip()
+    try:
+        member = bot.get_chat_member(ch_id, int(user_id))
+        status = getattr(member, "status", "")
+        if status in ("creator", "administrator", "member"):
+            with state_lock:
+                verified_users.add(int(user_id))
+            return True
+        if status == "restricted" and getattr(member, "is_member", False):
+            with state_lock:
+                verified_users.add(int(user_id))
+            return True
+        return False
+    except ApiTelegramException as e:
+        logging.warning(f"Private channel membership check error for user {user_id}: {e}")
+        with state_lock:
+            if int(user_id) in verified_users:
+                return True
+        return False
+    except Exception as e:
+        logging.warning(f"Unexpected channel check error: {e}")
+        return False
+
+
+def get_lock_markup():
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    ch_url = FORCE_CHANNEL_URL if FORCE_CHANNEL_URL else "https://t.me/+KiTyaxnZGzs5NTNl"
+    markup.add(
+        types.InlineKeyboardButton("📢 প্রাইভেট চ্যানেল জয়েন করুন", url=ch_url),
+        types.InlineKeyboardButton("✅ ভেরিফাই করুন", callback_data="verify_channel"),
+    )
+    return markup
+
+
+def send_lock_prompt(chat_id, reply_to_msg=None):
+    text = (
+        "🔒 *বট লকড!* 🔒\n\n"
+        "নিচের প্রাইভেট চ্যানেলটি জয়েন করে *ভেরিফাই* ক্লিক করো।\n"
+        "চ্যানেলে যুক্ত হওয়ার পর নিচের *✅ ভেরিফাই করুন* বাটনে চাপলেই বট আনলক হয়ে যাবে!"
+    )
+    if reply_to_msg is not None:
+        bot.reply_to(reply_to_msg, text, parse_mode="Markdown", reply_markup=get_lock_markup())
+    else:
+        bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=get_lock_markup())
+
+
+def ensure_user_unlocked(message_or_call, is_callback=False):
+    if is_callback:
+        user_id = message_or_call.from_user.id
+        chat_id = message_or_call.message.chat.id if message_or_call.message else user_id
+        if message_or_call.message and message_or_call.message.chat.type in ("group", "supergroup", "channel"):
+            return True
+        if check_user_in_channel(user_id):
+            return True
+        bot.answer_callback_query(
+            message_or_call.id,
+            "🔒 আগে প্রাইভেট চ্যানেল জয়েন করে ভেরিফাই করুন!",
+            show_alert=True
+        )
+        send_lock_prompt(chat_id)
+        return False
+    else:
+        msg = message_or_call
+        user_id = msg.from_user.id if msg.from_user else msg.chat.id
+        if msg.chat.type in ("group", "supergroup", "channel"):
+            return True
+        if check_user_in_channel(user_id):
+            return True
+        send_lock_prompt(msg.chat.id, reply_to_msg=msg)
+        return False
+
+
+# ==========================================
+# UI, NOTIFICATIONS & STATS HELPERS
 # ==========================================
 
 def register_chat(chat_id):
@@ -122,7 +241,8 @@ def get_control_markup():
         types.InlineKeyboardButton("▶️ Start Auto", callback_data="start_signal"),
         types.InlineKeyboardButton("⏸ Stop Auto", callback_data="stop_signal"),
         types.InlineKeyboardButton("🎯 Live Signal", callback_data="get_signal"),
-        types.InlineKeyboardButton("📊 Stats & Status", callback_data="check_status"),
+        types.InlineKeyboardButton("📊 Stats & Streak", callback_data="check_status"),
+        types.InlineKeyboardButton("🔀 Switch Mode", callback_data="cycle_mode"),
     )
     return markup
 
@@ -131,12 +251,14 @@ def get_welcome_message():
     return (
         "স্বাগতম মাহাদি ভাইয়ের প্রিমিয়াম বটে! এই বটে পেয়ে যাচ্ছেন সম্পূর্ণ ফ্রি সিগন্যাল। "
         "আমি হচ্ছি মাহাদি ভাইয়ের ছোট ভাই মাহাদি এনএক্স ডিআরকে বট।\n\n"
-        "🔄 *Unlimited Auto WinGo 30S Signals:* Active\n"
-        "📈 *Market Engine:* ZigZag • Trend • Flow • Markov\n\n"
+        "🔔 *Welcome Notification:* আপনার অ্যাকাউন্ট সফলভাবে ভেরিফায়েড ও আনলক হয়েছে!\n"
+        "🔄 *24/7 Unlimited Signals:* সক্রিয় (যতক্ষণ না আপনি Stop করেন)\n"
+        "🧠 *Smart Engine:* ZigZag • Trend • Flow • Markov\n\n"
         "কমান্ড বা বাটন:\n"
-        "• `/signal` — সাথে সাথে সিগন্যাল আনুন\n"
+        "• `/signal` — তাৎক্ষণিক লাইভ সিগন্যাল দেখুন\n"
         "• `/status` — টোটাল সিগন্যাল, উইন/লস ও হাইয়েস্ট স্ট্রিক দেখুন\n"
-        "• `/stop` — অটো সিগন্যাল বিরতি দিন"
+        "• `/mode` — মার্কেট প্যাটার্ন মোড পরিবর্তন করুন\n"
+        "• `/stop` — অটো সিগন্যাল সাময়িকভাবে বন্ধ করুন"
     )
 
 
@@ -150,14 +272,18 @@ def format_stats_block():
         c_win = current_win_streak
         c_loss = current_loss_streak
         m_mode = active_market_mode
+        f_mode = forced_market_mode
+
+    decided = t_win + t_loss
+    win_rate = (t_win / decided * 100.0) if decided > 0 else 0.0
 
     return (
-        "📈 *Signal Statistics*\n"
-        f"• Market Mode: *{m_mode}*\n"
+        "📈 *Signal & Streak Statistics*\n"
+        f"• Market Mode: *{m_mode}* (Preference: *{f_mode}*)\n"
         f"• Total Signals: *{t_sig}*\n"
-        f"• Total Wins: *{t_win}* | Total Losses: *{t_loss}*\n"
-        f"• Highest Win Streak: *{h_win}* (Current: {c_win})\n"
-        f"• Highest Loss Streak: *{h_loss}* (Current: {c_loss})"
+        f"• Total Wins: *{t_win}* | Total Losses: *{t_loss}* | Win Rate: *{win_rate:.1f}%*\n"
+        f"• Highest Win Streak: *{h_win}* (Current streak: {c_win})\n"
+        f"• Highest Loss Streak: *{h_loss}* (Current streak: {c_loss})"
     )
 
 
@@ -179,6 +305,19 @@ def record_outcome(is_win):
             if current_loss_streak > highest_loss_streak:
                 highest_loss_streak = current_loss_streak
 
+
+def notify_admin_event(event_text):
+    if not ADMIN_ID:
+        return
+    try:
+        bot.send_message(str(ADMIN_ID), f"🔔 *Advance Notification*\n{event_text}", parse_mode="Markdown")
+    except Exception:
+        pass
+
+
+# ==========================================
+# API & 4-MARKET PATTERN ENGINE
+# ==========================================
 
 def fetch_history():
     headers = {
@@ -229,7 +368,7 @@ def _pred_zigzag_market(outcomes, idx):
 
 
 def _pred_trend_market(outcomes, idx):
-    """Detects continuation trend when a side repeats for 2+ steps."""
+    """Detects continuation trend when a side repeats."""
     if idx < 2:
         return None
     if outcomes[idx - 1] == outcomes[idx - 2]:
@@ -238,13 +377,11 @@ def _pred_trend_market(outcomes, idx):
 
 
 def _pred_flow_market(outcomes, idx):
-    """Detects local flow/cluster rhythm (double pairs or two-one flow)."""
+    """Detects local flow rhythm (double pairs or two-one flow)."""
     if idx < 3:
         return None
-    # Double pair flow: e.g. BIG, BIG, SMALL, SMALL -> next SMALL (or continuation)
     if idx >= 4 and outcomes[idx - 1] == outcomes[idx - 2] and outcomes[idx - 3] == outcomes[idx - 4]:
         return _opposite(outcomes[idx - 1])
-    # Two-one flow: e.g. BIG, BIG, SMALL -> next SMALL
     if outcomes[idx - 2] == outcomes[idx - 3] and outcomes[idx - 1] != outcomes[idx - 2]:
         return outcomes[idx - 1]
     return None
@@ -290,10 +427,6 @@ MARKET_DETECTORS = {
 
 
 def analyze_patterns(history):
-    """
-    Evaluates ZIGZAG, TREND, FLOW, and MARKOV detectors across recent history
-    and picks the highest-accuracy market pattern for the next period.
-    """
     global active_market_mode
 
     if not history:
@@ -304,18 +437,30 @@ def analyze_patterns(history):
     outcomes = [determine_big_small(n) for _, n in history]
     n = len(outcomes)
 
+    with state_lock:
+        preferred = forced_market_mode
+
     if n < 3:
         pred = _opposite(outcomes[-1])
         with state_lock:
             active_market_mode = "ZIGZAG"
         return pred
 
-    # Recent alternating rate (last 8 outcomes)
     recent_slice = outcomes[-8:]
     alt_ratio = (
         sum(1 for a, b in zip(recent_slice, recent_slice[1:]) if a != b)
         / (len(recent_slice) - 1)
     )
+
+    if preferred in MARKET_DETECTORS:
+        det = MARKET_DETECTORS[preferred]
+        p = det(outcomes, n)
+        if p is None:
+            p = _opposite(outcomes[-1]) if preferred == "ZIGZAG" else outcomes[-1]
+        with state_lock:
+            active_market_mode = preferred
+        logging.info(f"Forced Mode -> {preferred} | AltRatio: {alt_ratio:.0%} | Pred: {p}")
+        return p
 
     lookback_start = max(3, n - 40)
     best_mode = "MARKOV"
@@ -333,7 +478,6 @@ def analyze_patterns(history):
                     hits += 1
 
         accuracy = (hits / total) if total > 0 else 0.5
-        # Context weight so ZigZag wins in choppy/alternating markets and Trend/Flow in streaks
         weight = 0.0
         if mode_name == "ZIGZAG" and alt_ratio >= 0.65:
             weight += 0.12
@@ -407,6 +551,9 @@ def build_result_text(issue_str, number, actual_result, status, pred_text, sig_n
         h_loss = highest_loss_streak
         mode_lbl = active_market_mode
 
+    decided = t_win + t_loss
+    win_rate = (t_win / decided * 100.0) if decided > 0 else 0.0
+
     return (
         "🎯 *WINGO 30S LIVE SIGNAL* 🎯\n\n"
         f"🔢 Signal #{sig_num} | 📊 Mode: *{mode_lbl}*\n"
@@ -414,7 +561,7 @@ def build_result_text(issue_str, number, actual_result, status, pred_text, sig_n
         f"🎯 Prediction: *{pred_text}*\n"
         f"🔢 Number: *{number}* ({actual_result})\n"
         f"🔥 STATUS: *{status}*\n\n"
-        f"📊 Total: {t_sig} | ✅ W: {t_win} | ❌ L: {t_loss}\n"
+        f"📊 Total: {t_sig} | ✅ W: {t_win} | ❌ L: {t_loss} ({win_rate:.1f}%)\n"
         f"🏆 Max Win Streak: {h_win} | 💀 Max Loss Streak: {h_loss}\n\n"
         "🔮 মাহাদি এনএক্স ডিআরকে বট"
     )
@@ -525,7 +672,7 @@ def send_instant_snapshot(chat_id):
 
 def build_full_status_text():
     with state_lock:
-        active_flag = "ON (Unlimited)" if signals_enabled else "OFF"
+        active_flag = "ON (24/7 Unlimited)" if signals_enabled else "OFF"
         l_issue = last_processed_issue or "N/A"
         t_issue = target_issue or "N/A"
         h_count = last_history_count
@@ -542,13 +689,17 @@ def build_full_status_text():
 
 
 # ==========================================
-# TELEGRAM COMMAND & BUTTON HANDLERS
+# TELEGRAM COMMAND, CHANNEL & BUTTON HANDLERS
 # ==========================================
 
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
     global signals_enabled
     register_chat(message.chat.id)
+
+    if not ensure_user_unlocked(message, is_callback=False):
+        return
+
     with state_lock:
         signals_enabled = True
 
@@ -560,6 +711,10 @@ def handle_start(message):
 def handle_signal_cmd(message):
     global signals_enabled
     register_chat(message.chat.id)
+
+    if not ensure_user_unlocked(message, is_callback=False):
+        return
+
     with state_lock:
         signals_enabled = True
     send_instant_snapshot(message.chat.id)
@@ -569,11 +724,15 @@ def handle_signal_cmd(message):
 def handle_stop_cmd(message):
     global signals_enabled
     register_chat(message.chat.id)
+
+    if not ensure_user_unlocked(message, is_callback=False):
+        return
+
     with state_lock:
         signals_enabled = False
     bot.reply_to(
         message,
-        "⏸ অটো সিগন্যাল সাময়িকভাবে বন্ধ করা হয়েছে। আবার আনলিমিটেড চালু করতে `/start` বা `▶️ Start Auto` চাপুন।",
+        "⏸ আনলিমিটেড অটো সিগন্যাল বিরতি দেওয়া হয়েছে। আবার 24/7 চালু করতে `/start` বা `▶️ Start Auto` চাপুন।",
         parse_mode="Markdown",
         reply_markup=get_control_markup()
     )
@@ -582,7 +741,33 @@ def handle_stop_cmd(message):
 @bot.message_handler(commands=["status", "stats"])
 def handle_status(message):
     register_chat(message.chat.id)
+
+    if not ensure_user_unlocked(message, is_callback=False):
+        return
+
     bot.reply_to(message, build_full_status_text(), parse_mode="Markdown", reply_markup=get_control_markup())
+
+
+@bot.message_handler(commands=["mode"])
+def handle_mode_cmd(message):
+    global forced_market_mode
+    register_chat(message.chat.id)
+
+    if not ensure_user_unlocked(message, is_callback=False):
+        return
+
+    modes = ["AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"]
+    with state_lock:
+        idx = modes.index(forced_market_mode) if forced_market_mode in modes else 0
+        forced_market_mode = modes[(idx + 1) % len(modes)]
+        new_m = forced_market_mode
+
+    bot.reply_to(
+        message,
+        f"🔀 মার্কেট প্যাটার্ন মোড পরিবর্তন হয়েছে: *{new_m}*",
+        parse_mode="Markdown",
+        reply_markup=get_control_markup()
+    )
 
 
 @bot.message_handler(content_types=["new_chat_members"])
@@ -602,6 +787,33 @@ def handle_new_member(message):
                 reply_markup=get_control_markup()
             )
             send_instant_snapshot(message.chat.id)
+        else:
+            name = getattr(member, "first_name", None) or "মেম্বার"
+            try:
+                bot.send_message(
+                    message.chat.id,
+                    f"🔔 *Welcome Notification*\nস্বাগতম *{name}*! মাহাদি এনএক্স ডিআরকে বট পরিবারে আপনাকে স্বাগতম।",
+                    parse_mode="Markdown"
+                )
+            except Exception:
+                pass
+
+
+@bot.chat_member_handler()
+def handle_chat_member_update(update):
+    """Tracks users joining or leaving the configured private channel/group."""
+    try:
+        new_status = getattr(update.new_chat_member, "status", "")
+        user = getattr(update.new_chat_member, "user", None)
+        chat = getattr(update, "chat", None)
+        if chat and chat.id:
+            register_chat(chat.id)
+        if user and new_status in ("member", "administrator", "creator"):
+            with state_lock:
+                verified_users.add(int(user.id))
+            notify_admin_event(f"নতুন মেম্বার জয়েন করেছে: *{user.first_name}* (`{user.id}`)")
+    except Exception as e:
+        logging.debug(f"chat_member_handler note: {e}")
 
 
 @bot.message_handler(func=lambda msg: True, content_types=["text"])
@@ -615,15 +827,41 @@ def handle_any_group_or_private_message(message):
 
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback_buttons(call):
-    global signals_enabled
-    chat_id = call.message.chat.id if call.message else call.from_user.id
+    global signals_enabled, forced_market_mode
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id if call.message else user_id
     register_chat(chat_id)
 
     try:
+        if call.data == "verify_channel":
+            if check_user_in_channel(user_id):
+                with state_lock:
+                    signals_enabled = True
+                    verified_users.add(int(user_id))
+                bot.answer_callback_query(call.id, "✅ ভেরিফিকেশন সফল! বট আনলক হয়েছে।")
+                try:
+                    if call.message:
+                        bot.delete_message(chat_id, call.message.message_id)
+                except Exception:
+                    pass
+                bot.send_message(chat_id, get_welcome_message(), parse_mode="Markdown", reply_markup=get_control_markup())
+                send_instant_snapshot(chat_id)
+                notify_admin_event(f"ইউজার ভেরিফাই করেছে: *{call.from_user.first_name}* (`{user_id}`)")
+            else:
+                bot.answer_callback_query(
+                    call.id,
+                    "❌ এখনো প্রাইভেট চ্যানেলে জয়েন করা হয়নি! আগে চ্যানেল জয়েন করে ভেরিফাই করুন।",
+                    show_alert=True
+                )
+            return
+
+        if not ensure_user_unlocked(call, is_callback=True):
+            return
+
         if call.data == "start_signal":
             with state_lock:
                 signals_enabled = True
-            bot.answer_callback_query(call.id, "▶️ আনলিমিটেড অটো সিগন্যাল চালু!")
+            bot.answer_callback_query(call.id, "▶️ 24/7 আনলিমিটেড সিগন্যাল চালু!")
             bot.send_message(chat_id, get_welcome_message(), parse_mode="Markdown", reply_markup=get_control_markup())
             send_instant_snapshot(chat_id)
 
@@ -642,6 +880,20 @@ def handle_callback_buttons(call):
         elif call.data == "check_status":
             bot.answer_callback_query(call.id, "📊 স্ট্যাটস আপডেট হচ্ছে...")
             bot.send_message(chat_id, build_full_status_text(), parse_mode="Markdown", reply_markup=get_control_markup())
+
+        elif call.data == "cycle_mode":
+            modes = ["AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"]
+            with state_lock:
+                idx = modes.index(forced_market_mode) if forced_market_mode in modes else 0
+                forced_market_mode = modes[(idx + 1) % len(modes)]
+                new_m = forced_market_mode
+            bot.answer_callback_query(call.id, f"🔀 মোড: {new_m}")
+            bot.send_message(
+                chat_id,
+                f"🔀 মার্কেট প্যাটার্ন মোড সেট হয়েছে: *{new_m}*",
+                parse_mode="Markdown",
+                reply_markup=get_control_markup()
+            )
     except Exception as cb_err:
         logging.error(f"Callback error: {cb_err}")
 
@@ -656,8 +908,8 @@ def start_telegram_polling():
     while True:
         try:
             bot.infinity_polling(
-                timeout=10,
-                long_polling_timeout=5,
+                timeout=15,
+                long_polling_timeout=10,
                 skip_pending=True,
                 allowed_updates=["message", "callback_query", "chat_member", "my_chat_member"]
             )
@@ -665,7 +917,11 @@ def start_telegram_polling():
         except ApiTelegramException as e:
             err_str = str(e)
             if "409" in err_str or "conflict" in err_str.lower():
-                logging.warning(f"Telegram 409 conflict detected; waiting {conflict_wait}s before re-syncing...")
+                logging.warning(f"Telegram 409 conflict detected; resetting session & waiting {conflict_wait}s...")
+                try:
+                    bot.stop_polling()
+                except Exception:
+                    pass
                 time.sleep(conflict_wait)
                 conflict_wait = min(30, conflict_wait + 5)
                 cleanup_webhook_safely()
@@ -678,13 +934,13 @@ def start_telegram_polling():
 
 
 # ==========================================
-# MAIN UNLIMITED AUTOMATION LOOP
+# MAIN UNLIMITED 24/7 AUTOMATION LOOP
 # ==========================================
 
 def run_auto_system():
     global last_processed_issue, pending_prediction, target_issue, last_history_count
 
-    logging.info("Unlimited Auto Win/Loss System started monitoring API...")
+    logging.info("24/7 Unlimited Auto Win/Loss System started monitoring API...")
 
     while True:
         try:
@@ -758,6 +1014,9 @@ def run_auto_system():
 if __name__ == "__main__":
     web_thread = threading.Thread(target=start_web_server, daemon=True)
     web_thread.start()
+
+    keepalive_thread = threading.Thread(target=start_self_keepalive, daemon=True)
+    keepalive_thread.start()
 
     polling_thread = threading.Thread(target=start_telegram_polling, daemon=True)
     polling_thread.start()
