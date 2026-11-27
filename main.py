@@ -1,3 +1,4 @@
+import os
 import time
 import logging
 import threading
@@ -11,23 +12,22 @@ from telebot.apihelper import ApiTelegramException
 # ==========================================
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
-CHAT_ID = -1005451749892
+CHAT_ID = str(ADMIN_ID)
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
-CHECK_INTERVAL = 5  # Time in seconds between API checks
+CHECK_INTERVAL = 5
 
-# Configure Logging
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
 
-# Initialize Bot
 if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
     raise RuntimeError("Set BOT_TOKEN in this file using a NEW token from @BotFather.")
 bot = telebot.TeleBot(BOT_TOKEN)
 
+
 # ==========================================
-# DUMMY WEB SERVER FOR RENDER FREE PLAN
+# WEB SERVER FOR RENDER PORT BINDING
 # ==========================================
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -37,13 +37,15 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"YX Trader Ai Bot is running 24/7!")
 
     def log_message(self, format, *args):
-        pass  # Keep logs clean
+        pass
+
 
 def start_web_server():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
     logging.info(f"Health-check web server running on port {port}")
     server.serve_forever()
+
 
 # ==========================================
 # GLOBAL STATE VARIABLES
@@ -399,15 +401,12 @@ def run_auto_system():
 # ==========================================
 
 if __name__ == "__main__":
-    # 1. Start Web Server for Render Free Tier
     web_thread = threading.Thread(target=start_web_server, daemon=True)
     web_thread.start()
 
-    # 2. Start Telegram polling in a background daemon thread
     polling_thread = threading.Thread(target=start_telegram_polling, daemon=True)
     polling_thread.start()
 
-    # 3. Run the main signal loop with auto-restart on fatal errors
     while True:
         try:
             run_auto_system()
