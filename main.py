@@ -5,6 +5,7 @@ import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
 import telebot
+from telebot import types
 from telebot.apihelper import ApiTelegramException
 
 # ==========================================
@@ -13,11 +14,6 @@ from telebot.apihelper import ApiTelegramException
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
-
-# Send signals & results to BOTH private bot chat and group chat
-TARGET_CHATS = [str(ADMIN_ID)]
-if GROUP_ID and str(GROUP_ID) not in TARGET_CHATS:
-    TARGET_CHATS.append(str(GROUP_ID))
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
 CHECK_INTERVAL = 5  # Time in seconds between API checks
@@ -41,6 +37,18 @@ try:
 except Exception as wh_err:
     logging.warning(f"Webhook cleanup warning: {wh_err}")
 
+# Register slash command menu in Telegram
+try:
+    bot.set_my_commands([
+        types.BotCommand("start", "Start bot & show control buttons"),
+        types.BotCommand("signal", "Send/refresh live signal now"),
+        types.BotCommand("stop", "Pause auto signals"),
+        types.BotCommand("status", "Check bot & API status"),
+    ])
+    logging.info("Bot slash commands registered.")
+except Exception as cmd_err:
+    logging.warning(f"Could not register slash commands: {cmd_err}")
+
 
 # ==========================================
 # WEB SERVER FOR RENDER PORT BINDING
@@ -53,7 +61,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"YX Trader Ai Bot is running 24/7!")
 
     def log_message(self, format, *args):
-        pass  # Keep logs clean
+        pass
 
 
 def start_web_server():
@@ -66,23 +74,49 @@ def start_web_server():
 # ==========================================
 # GLOBAL STATE VARIABLES
 # ==========================================
+state_lock = threading.Lock()
 last_processed_issue = None
 last_history_count = 0
 pending_prediction = None
 target_issue = None
 signal_message_ids = {}  # {chat_id: message_id}
+signals_enabled = True
+
+# Active chats (both private bot chats and groups)
+active_chats = set()
+for initial_id in (str(ADMIN_ID), str(GROUP_ID) if GROUP_ID else ""):
+    if initial_id:
+        active_chats.add(initial_id)
 
 markov_table = {
     "BIG":   {"BIG": 0, "SMALL": 0},
     "SMALL": {"BIG": 0, "SMALL": 0}
 }
 markov_table_2nd = {}
-
 SECOND_ORDER_MIN_DATA = 30
+
 
 # ==========================================
 # HELPER FUNCTIONS & PATTERN ENGINE
 # ==========================================
+
+def register_chat(chat_id):
+    if chat_id is not None:
+        cid = str(chat_id)
+        with state_lock:
+            active_chats.add(cid)
+
+
+def get_control_markup():
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("▶️ Start Signal", callback_data="start_signal"),
+        types.InlineKeyboardButton("⏸ Stop Signal", callback_data="stop_signal"),
+        types.InlineKeyboardButton("🎯 Get Signal", callback_data="get_signal"),
+        types.InlineKeyboardButton("📊 Status", callback_data="check_status"),
+    )
+    return markup
+
 
 def fetch_history():
     headers = {
@@ -255,13 +289,9 @@ def format_period_display(issue_str):
     return issue_str[-5:] if len(issue_str) >= 5 else issue_str
 
 
-def send_signal_message(target_issue_str, prediction):
-    global signal_message_ids
-
-    signal_message_ids = {}
+def build_signal_text(target_issue_str, prediction):
     period_display = format_period_display(target_issue_str)
-
-    message = (
+    return (
         "🎯 WINGO 30S LIVE SIGNAL 🎯\n\n"
         f"📡 Period: {period_display}\n"
         f"🎯 Prediction: {prediction}\n"
@@ -269,82 +299,223 @@ def send_signal_message(target_issue_str, prediction):
         "🔮 YX Trader Ai Prediction"
     )
 
-    for chat_id in TARGET_CHATS:
-        try:
-            sent = bot.send_message(chat_id, message)
-            signal_message_ids[chat_id] = sent.message_id
-            logging.info(
-                f"SIGNAL SENT -> Chat: {chat_id} | Period: {period_display} | "
-                f"Prediction: {prediction} | msg_id: {sent.message_id}"
-            )
-        except ApiTelegramException as e:
-            logging.error(f"Failed to send signal to Chat {chat_id}: {e}")
 
-
-def send_result_message(issue_str, number, actual_result, status):
-    global signal_message_ids
-
+def build_result_text(issue_str, number, actual_result, status, pred_text):
     period_display = format_period_display(issue_str)
-
-    updated_message = (
+    return (
         "🎯 WINGO 30S LIVE SIGNAL 🎯\n\n"
         f"📡 Period: {period_display}\n"
-        f"🎯 Prediction: {pending_prediction}\n"
+        f"🎯 Prediction: {pred_text}\n"
         f"🔢 Number: {number} ({actual_result})\n"
         f"🔥 STATUS: {status}\n\n"
         "🔮 YX Trader Ai Prediction"
     )
 
-    for chat_id in TARGET_CHATS:
-        msg_id = signal_message_ids.get(chat_id)
+
+def send_signal_to_chat(chat_id, target_issue_str, prediction):
+    cid = str(chat_id)
+    message = build_signal_text(target_issue_str, prediction)
+    try:
+        sent = bot.send_message(cid, message)
+        with state_lock:
+            signal_message_ids[cid] = sent.message_id
+        logging.info(
+            f"SIGNAL SENT -> Chat: {cid} | Period: {format_period_display(target_issue_str)} | "
+            f"Prediction: {prediction} | msg_id: {sent.message_id}"
+        )
+        return True
+    except ApiTelegramException as e:
+        logging.warning(f"Could not send signal to Chat {cid}: {e}")
+        return False
+
+
+def send_signal_message(target_issue_str, prediction):
+    if not signals_enabled:
+        return
+
+    with state_lock:
+        chats_snapshot = list(active_chats)
+        signal_message_ids.clear()
+
+    for cid in chats_snapshot:
+        send_signal_to_chat(cid, target_issue_str, prediction)
+
+
+def send_result_message(issue_str, number, actual_result, status):
+    with state_lock:
+        chats_snapshot = list(active_chats)
+        msg_map = dict(signal_message_ids)
+        pred_text = pending_prediction
+
+    updated_message = build_result_text(issue_str, number, actual_result, status, pred_text)
+
+    for cid in chats_snapshot:
+        msg_id = msg_map.get(cid)
         if msg_id:
             try:
                 bot.edit_message_text(
-                    chat_id=chat_id,
+                    chat_id=cid,
                     message_id=msg_id,
                     text=updated_message
                 )
                 logging.info(
-                    f"RESULT EDITED -> Chat: {chat_id} | Period: {period_display} | "
+                    f"RESULT EDITED -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
                     f"Result: {number} ({actual_result}) | Status: {status}"
                 )
                 continue
             except ApiTelegramException as e:
-                logging.warning(f"Could not edit message in Chat {chat_id}: {e}. Sending new message.")
+                logging.warning(f"Could not edit message in Chat {cid}: {e}. Sending new message.")
 
         try:
-            bot.send_message(chat_id, updated_message)
+            bot.send_message(cid, updated_message)
             logging.info(
-                f"RESULT SENT (new) -> Chat: {chat_id} | Period: {period_display} | "
+                f"RESULT SENT (new) -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
                 f"Result: {number} ({actual_result}) | Status: {status}"
             )
         except ApiTelegramException as e:
-            logging.error(f"Failed to send result to Chat {chat_id}: {e}")
+            logging.warning(f"Could not send result to Chat {cid}: {e}")
+
+
+def trigger_immediate_signal(chat_id):
+    global target_issue, pending_prediction, last_processed_issue, last_history_count
+
+    cid = str(chat_id)
+    register_chat(cid)
+
+    history = fetch_history()
+    if not history:
+        bot.send_message(cid, "⚠️ API থেকে এখন ডেটা পাওয়া যাচ্ছে না, একটু পর আবার চেষ্টা করুন।")
+        return
+
+    with state_lock:
+        last_history_count = len(history)
+        issue_number, number = history[-1]
+        if not target_issue or not pending_prediction:
+            last_processed_issue = issue_number
+            numbers = [n for _, n in history]
+            target_issue = get_next_issue_str(issue_number)
+            pending_prediction = analyze_patterns(numbers)
+        cur_target = target_issue
+        cur_pred = pending_prediction
+
+    ok = send_signal_to_chat(cid, cur_target, cur_pred)
+    if not ok:
+        bot.send_message(cid, "⚠️ এই চ্যাট/গ্রুপে সিগন্যাল পাঠাতে সমস্যা হচ্ছে। বটকে গ্রুপে অ্যাড করে Send Message পারমিশন দিন।")
 
 
 # ==========================================
-# TELEGRAM COMMAND HANDLERS
+# TELEGRAM COMMAND & BUTTON HANDLERS
 # ==========================================
 
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
+    global signals_enabled
+    register_chat(message.chat.id)
+    with state_lock:
+        signals_enabled = True
+
+    text = (
+        "🤖 *YX Trader Ai Signal Bot* চালু আছে!\n\n"
+        "এই চ্যাট ও যুক্ত গ্রুপে অটোমেটিক WinGo 30S সিগন্যাল যাবে।\n"
+        "নিচের বাটন বা কমান্ড ব্যবহার করুন:\n"
+        "• `/signal` — সাথে সাথে সিগন্যাল আনুন\n"
+        "• `/stop` — অটো সিগন্যাল বিরতি দিন\n"
+        "• `/status` — বটের অবস্থা দেখুন"
+    )
+    bot.reply_to(message, text, parse_mode="Markdown", reply_markup=get_control_markup())
+    trigger_immediate_signal(message.chat.id)
+
+
+@bot.message_handler(commands=["signal"])
+def handle_signal_cmd(message):
+    global signals_enabled
+    register_chat(message.chat.id)
+    with state_lock:
+        signals_enabled = True
+    trigger_immediate_signal(message.chat.id)
+
+
+@bot.message_handler(commands=["stop"])
+def handle_stop_cmd(message):
+    global signals_enabled
+    register_chat(message.chat.id)
+    with state_lock:
+        signals_enabled = False
     bot.reply_to(
         message,
-        "🤖 YX Trader Ai Signal Bot is running!\n\n"
-        "Signals are sent automatically every period.\n"
-        "Commands:\n/start - Show this message\n/status - Check bot status"
+        "⏸ অটো সিগন্যাল সাময়িকভাবে বন্ধ করা হয়েছে। আবার চালু করতে `/start` বা নিচের বাটন চাপুন।",
+        parse_mode="Markdown",
+        reply_markup=get_control_markup()
     )
 
 
 @bot.message_handler(commands=["status"])
 def handle_status(message):
-    status_msg = (
-        f"✅ Bot is active\n"
-        f"📡 Last Issue: {last_processed_issue or 'N/A'}\n"
-        f"🎯 Target Issue: {target_issue or 'N/A'}\n"
-        f"📊 Latest results from API: {last_history_count}"
-    )
-    bot.reply_to(message, status_msg)
+    register_chat(message.chat.id)
+    with state_lock:
+        chats_list = ", ".join(sorted(active_chats)) if active_chats else "None"
+        status_msg = (
+            f"✅ Bot is active (Auto Signal: {'ON' if signals_enabled else 'OFF'})\n"
+            f"📡 Last Issue: {last_processed_issue or 'N/A'}\n"
+            f"🎯 Target Issue: {target_issue or 'N/A'}\n"
+            f"📊 Latest results from API: {last_history_count}\n"
+            f"💬 Active Chats: {chats_list}"
+        )
+    bot.reply_to(message, status_msg, reply_markup=get_control_markup())
+
+
+@bot.message_handler(content_types=["new_chat_members"])
+def handle_new_member(message):
+    register_chat(message.chat.id)
+    for member in message.new_chat_members:
+        if member.id == bot.get_me().id:
+            bot.send_message(
+                message.chat.id,
+                "🤖 ধন্যবাদ! এই গ্রুপে *YX Trader Ai Signal Bot* যুক্ত হয়েছে।\n"
+                "নিচের বাটন দিয়ে সিগন্যাল কন্ট্রোল করতে পারেন:",
+                parse_mode="Markdown",
+                reply_markup=get_control_markup()
+            )
+            trigger_immediate_signal(message.chat.id)
+
+
+@bot.callback_query_handler(func=lambda call: True)
+def handle_callback_buttons(call):
+    global signals_enabled
+    chat_id = call.message.chat.id if call.message else call.from_user.id
+    register_chat(chat_id)
+
+    try:
+        if call.data == "start_signal":
+            with state_lock:
+                signals_enabled = True
+            bot.answer_callback_query(call.id, "▶️ সিগন্যাল চালু করা হয়েছে!")
+            trigger_immediate_signal(chat_id)
+
+        elif call.data == "stop_signal":
+            with state_lock:
+                signals_enabled = False
+            bot.answer_callback_query(call.id, "⏸ সিগন্যাল বন্ধ করা হয়েছে!")
+            bot.send_message(chat_id, "⏸ সিগন্যাল পাঠানো বন্ধ রাখা হয়েছে।", reply_markup=get_control_markup())
+
+        elif call.data == "get_signal":
+            with state_lock:
+                signals_enabled = True
+            bot.answer_callback_query(call.id, "🎯 লাইভ সিগন্যাল পাঠানো হচ্ছে...")
+            trigger_immediate_signal(chat_id)
+
+        elif call.data == "check_status":
+            bot.answer_callback_query(call.id, "📊 স্ট্যাটাস চেক করা হচ্ছে...")
+            with state_lock:
+                status_msg = (
+                    f"✅ Bot is active (Auto Signal: {'ON' if signals_enabled else 'OFF'})\n"
+                    f"📡 Last Issue: {last_processed_issue or 'N/A'}\n"
+                    f"🎯 Target Issue: {target_issue or 'N/A'}\n"
+                    f"📊 Latest results from API: {last_history_count}"
+                )
+            bot.send_message(chat_id, status_msg, reply_markup=get_control_markup())
+    except Exception as cb_err:
+        logging.error(f"Callback error: {cb_err}")
 
 
 # ==========================================
@@ -355,7 +526,12 @@ def start_telegram_polling():
     logging.info("Telegram polling thread started.")
     while True:
         try:
-            bot.infinity_polling(timeout=10, long_polling_timeout=5, skip_pending=True)
+            bot.infinity_polling(
+                timeout=10,
+                long_polling_timeout=5,
+                skip_pending=True,
+                allowed_updates=["message", "callback_query", "chat_member", "my_chat_member"]
+            )
         except ApiTelegramException as e:
             logging.error(f"Telegram polling error: {e}. Retrying in 5s...")
             time.sleep(5)
@@ -369,7 +545,7 @@ def start_telegram_polling():
 # ==========================================
 
 def run_auto_system():
-    global last_processed_issue, pending_prediction, target_issue, signal_message_ids, last_history_count
+    global last_processed_issue, pending_prediction, target_issue, last_history_count
 
     logging.info("Auto Win/Loss System started monitoring API with Pattern Engine...")
 
@@ -378,24 +554,34 @@ def run_auto_system():
             history = fetch_history()
 
             if history:
-                last_history_count = len(history)
                 issue_number, number = history[-1]
 
-                if target_issue is None:
-                    last_processed_issue = issue_number
+                with state_lock:
+                    last_history_count = len(history)
+                    is_first = (target_issue is None)
+                    is_new_issue = (issue_number != last_processed_issue)
 
+                if is_first:
                     numbers = [n for _, n in history]
-                    target_issue = get_next_issue_str(issue_number)
-                    pending_prediction = analyze_patterns(numbers)
+                    next_issue = get_next_issue_str(issue_number)
+                    pred = analyze_patterns(numbers)
+
+                    with state_lock:
+                        last_processed_issue = issue_number
+                        target_issue = next_issue
+                        pending_prediction = pred
+
                     logging.info(f"Analysis on latest {len(numbers)} results from API")
+                    send_signal_message(next_issue, pred)
 
-                    send_signal_message(target_issue, pending_prediction)
-
-                elif issue_number != last_processed_issue:
-                    last_processed_issue = issue_number
+                elif is_new_issue:
+                    with state_lock:
+                        last_processed_issue = issue_number
+                        cur_target = target_issue
+                        cur_pred = pending_prediction
 
                     current_issue_num = issue_to_int(issue_number)
-                    target_issue_num = issue_to_int(target_issue)
+                    target_issue_num = issue_to_int(cur_target)
 
                     if (
                         current_issue_num is not None
@@ -403,16 +589,20 @@ def run_auto_system():
                         and current_issue_num >= target_issue_num
                     ):
                         actual_result = determine_big_small(number)
-                        status = "✅ WIN" if pending_prediction == actual_result else "❌ LOSS"
+                        status = "✅ WIN" if cur_pred == actual_result else "❌ LOSS"
 
                         send_result_message(issue_number, number, actual_result, status)
 
                         numbers = [n for _, n in history]
-                        target_issue = get_next_issue_str(issue_number)
-                        pending_prediction = analyze_patterns(numbers)
-                        logging.info(f"Analysis on latest {len(numbers)} results from API")
+                        next_issue = get_next_issue_str(issue_number)
+                        pred = analyze_patterns(numbers)
 
-                        send_signal_message(target_issue, pending_prediction)
+                        with state_lock:
+                            target_issue = next_issue
+                            pending_prediction = pred
+
+                        logging.info(f"Analysis on latest {len(numbers)} results from API")
+                        send_signal_message(next_issue, pred)
 
         except ApiTelegramException as tele_err:
             logging.error(f"Telegram API Exception: {tele_err}")
