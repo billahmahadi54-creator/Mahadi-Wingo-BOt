@@ -16,7 +16,7 @@ ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
-CHECK_INTERVAL = 3  # Fast check interval so 30s results & next signals never lag
+CHECK_INTERVAL = 3
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -60,7 +60,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"YX Trader Ai Bot is running 24/7!")
+        self.wfile.write(b"Mahadi NX DRK Bot is running 24/7!")
 
     def log_message(self, format, *args):
         pass
@@ -83,6 +83,7 @@ pending_prediction = None
 target_issue = None
 signal_message_ids = {}  # {chat_id: message_id}
 signals_enabled = True
+active_market_mode = "AUTO"
 
 # Signal & streak statistics
 total_signals = 0
@@ -93,7 +94,7 @@ current_loss_streak = 0
 highest_win_streak = 0
 highest_loss_streak = 0
 
-# Active chats (private bot chats & groups that interact or exist)
+# Active chats (private bot chats & groups)
 active_chats = set()
 verified_chats = set()
 if str(ADMIN_ID).strip():
@@ -101,16 +102,9 @@ if str(ADMIN_ID).strip():
 if GROUP_ID and str(GROUP_ID).strip():
     active_chats.add(str(GROUP_ID).strip())
 
-markov_table = {
-    "BIG":   {"BIG": 0, "SMALL": 0},
-    "SMALL": {"BIG": 0, "SMALL": 0}
-}
-markov_table_2nd = {}
-SECOND_ORDER_MIN_DATA = 30
-
 
 # ==========================================
-# HELPER FUNCTIONS & PATTERN ENGINE
+# HELPER FUNCTIONS & 4-MARKET PATTERN ENGINE
 # ==========================================
 
 def register_chat(chat_id):
@@ -133,6 +127,19 @@ def get_control_markup():
     return markup
 
 
+def get_welcome_message():
+    return (
+        "স্বাগতম মাহাদি ভাইয়ের প্রিমিয়াম বটে! এই বটে পেয়ে যাচ্ছেন সম্পূর্ণ ফ্রি সিগন্যাল। "
+        "আমি হচ্ছি মাহাদি ভাইয়ের ছোট ভাই মাহাদি এনএক্স ডিআরকে বট।\n\n"
+        "🔄 *Unlimited Auto WinGo 30S Signals:* Active\n"
+        "📈 *Market Engine:* ZigZag • Trend • Flow • Markov\n\n"
+        "কমান্ড বা বাটন:\n"
+        "• `/signal` — সাথে সাথে সিগন্যাল আনুন\n"
+        "• `/status` — টোটাল সিগন্যাল, উইন/লস ও হাইয়েস্ট স্ট্রিক দেখুন\n"
+        "• `/stop` — অটো সিগন্যাল বিরতি দিন"
+    )
+
+
 def format_stats_block():
     with state_lock:
         t_sig = total_signals
@@ -142,9 +149,11 @@ def format_stats_block():
         h_loss = highest_loss_streak
         c_win = current_win_streak
         c_loss = current_loss_streak
+        m_mode = active_market_mode
 
     return (
         "📈 *Signal Statistics*\n"
+        f"• Market Mode: *{m_mode}*\n"
         f"• Total Signals: *{t_sig}*\n"
         f"• Total Wins: *{t_win}* | Total Losses: *{t_loss}*\n"
         f"• Highest Win Streak: *{h_win}* (Current: {c_win})\n"
@@ -206,120 +215,152 @@ def determine_big_small(number):
     return "BIG" if number >= 5 else "SMALL"
 
 
-def update_markov(history):
-    global markov_table, markov_table_2nd
-
-    markov_table = {
-        "BIG":   {"BIG": 0, "SMALL": 0},
-        "SMALL": {"BIG": 0, "SMALL": 0}
-    }
-    markov_table_2nd = {}
-
-    outcomes = [determine_big_small(n) for n in list(history)]
-
-    for i in range(1, len(outcomes)):
-        prev = outcomes[i - 1]
-        curr = outcomes[i]
-        markov_table[prev][curr] += 1
-
-        if i >= 2:
-            key = f"{outcomes[i-2]}|{outcomes[i-1]}"
-            if key not in markov_table_2nd:
-                markov_table_2nd[key] = {"BIG": 0, "SMALL": 0}
-            markov_table_2nd[key][curr] += 1
+def _opposite(side):
+    return "SMALL" if side == "BIG" else "BIG"
 
 
-PATTERN_NAMES = ('streak3', 'streak2', 'two_one', 'double', 'zigzag1')
-PATTERN_MIN_CASES = 5
-
-
-def _pattern_pred_at(outcomes, j, name):
-    if j < 5:
+def _pred_zigzag_market(outcomes, idx):
+    """Detects alternating BIG/SMALL zigzag rhythm."""
+    if idx < 2:
         return None
-    if name == 'streak2':
-        return outcomes[j - 1] if outcomes[j - 1] == outcomes[j - 2] else None
-    if name == 'streak3':
-        if j >= 3 and outcomes[j - 1] == outcomes[j - 2] == outcomes[j - 3]:
-            return outcomes[j - 1]
-        return None
-    if name == 'zigzag1':
-        if outcomes[j - 1] != outcomes[j - 2]:
-            return 'SMALL' if outcomes[j - 1] == 'BIG' else 'BIG'
-        return None
-    if name == 'double':
-        if (j >= 4 and outcomes[j - 1] == outcomes[j - 2]
-                and outcomes[j - 3] == outcomes[j - 4]
-                and outcomes[j - 1] != outcomes[j - 3]):
-            return outcomes[j - 1]
-        return None
-    if name == 'two_one':
-        if (j >= 3 and outcomes[j - 1] != outcomes[j - 2]
-                and outcomes[j - 2] == outcomes[j - 3]):
-            return outcomes[j - 1]
-        return None
+    if outcomes[idx - 1] != outcomes[idx - 2]:
+        return _opposite(outcomes[idx - 1])
     return None
 
 
-def _alt_rate_last10(outcomes):
-    w = outcomes[-10:]
-    if len(w) < 2:
-        return 0.5
-    return sum(1 for a, b in zip(w, w[1:]) if a != b) / (len(w) - 1)
+def _pred_trend_market(outcomes, idx):
+    """Detects continuation trend when a side repeats for 2+ steps."""
+    if idx < 2:
+        return None
+    if outcomes[idx - 1] == outcomes[idx - 2]:
+        return outcomes[idx - 1]
+    return None
 
 
-def _repeat_rate(outcomes):
-    if len(outcomes) < 2:
-        return 0.5
-    return sum(1 for a, b in zip(outcomes, outcomes[1:]) if a == b) / (len(outcomes) - 1)
+def _pred_flow_market(outcomes, idx):
+    """Detects local flow/cluster rhythm (double pairs or two-one flow)."""
+    if idx < 3:
+        return None
+    # Double pair flow: e.g. BIG, BIG, SMALL, SMALL -> next SMALL (or continuation)
+    if idx >= 4 and outcomes[idx - 1] == outcomes[idx - 2] and outcomes[idx - 3] == outcomes[idx - 4]:
+        return _opposite(outcomes[idx - 1])
+    # Two-one flow: e.g. BIG, BIG, SMALL -> next SMALL
+    if outcomes[idx - 2] == outcomes[idx - 3] and outcomes[idx - 1] != outcomes[idx - 2]:
+        return outcomes[idx - 1]
+    return None
+
+
+def _pred_markov_market(outcomes, idx):
+    """First-order Markov transition prediction up to index `idx`."""
+    if idx < 2:
+        return None
+    last_side = outcomes[idx - 1]
+    big_to_big = big_to_small = small_to_big = small_to_small = 0
+    for i in range(1, idx):
+        prev, curr = outcomes[i - 1], outcomes[i]
+        if prev == "BIG":
+            if curr == "BIG":
+                big_to_big += 1
+            else:
+                big_to_small += 1
+        else:
+            if curr == "BIG":
+                small_to_big += 1
+            else:
+                small_to_small += 1
+
+    if last_side == "BIG":
+        tot = big_to_big + big_to_small
+        if tot == 0:
+            return None
+        return "BIG" if big_to_big >= big_to_small else "SMALL"
+    else:
+        tot = small_to_big + small_to_small
+        if tot == 0:
+            return None
+        return "BIG" if small_to_big >= small_to_small else "SMALL"
+
+
+MARKET_DETECTORS = {
+    "ZIGZAG": _pred_zigzag_market,
+    "TREND": _pred_trend_market,
+    "FLOW": _pred_flow_market,
+    "MARKOV": _pred_markov_market,
+}
 
 
 def analyze_patterns(history):
-    if len(history) < 2:
-        return "BIG" if (len(history) % 2 == 0) else "SMALL"
+    """
+    Evaluates ZIGZAG, TREND, FLOW, and MARKOV detectors across recent history
+    and picks the highest-accuracy market pattern for the next period.
+    """
+    global active_market_mode
 
-    outcomes = [determine_big_small(n) for n in list(history)]
+    if not history:
+        with state_lock:
+            active_market_mode = "FLOW"
+        return "BIG"
+
+    outcomes = [determine_big_small(n) for _, n in history]
     n = len(outcomes)
 
-    alt10 = _alt_rate_last10(outcomes)
-    best_name = None
-    best_pred = None
-    best_score = 0.5
-    lo = max(5, n - 100)
-    for name in PATTERN_NAMES:
-        hits = tot = 0
-        for j in range(lo, n):
-            p = _pattern_pred_at(outcomes, j, name)
-            if p is None:
-                continue
-            tot += 1
-            hits += (p == outcomes[j])
-        if tot < PATTERN_MIN_CASES:
-            continue
-        score = hits / tot
-        if alt10 >= 0.7 and name == 'zigzag1':
-            score += 0.05
-        if alt10 <= 0.3 and name in ('streak2', 'streak3'):
-            score += 0.05
-        if score > best_score:
-            cur = _pattern_pred_at(outcomes, n, name)
-            if cur is not None:
-                best_score = score
-                best_name = name
-                best_pred = cur
-    if best_pred is not None:
-        logging.info(
-            f"Pattern {best_name} | score {best_score:.0%} | "
-            f"last10 alt {alt10:.0%} -> {best_pred}"
-        )
-        return best_pred
+    if n < 3:
+        pred = _opposite(outcomes[-1])
+        with state_lock:
+            active_market_mode = "ZIGZAG"
+        return pred
 
-    repeat = _repeat_rate(outcomes)
-    prediction = outcomes[-1] if repeat >= 0.5 else (
-        'SMALL' if outcomes[-1] == 'BIG' else 'BIG')
-    logging.info(
-        f"RepeatRate | repeat {repeat:.0%} | Last: {outcomes[-1]} -> {prediction}"
+    # Recent alternating rate (last 8 outcomes)
+    recent_slice = outcomes[-8:]
+    alt_ratio = (
+        sum(1 for a, b in zip(recent_slice, recent_slice[1:]) if a != b)
+        / (len(recent_slice) - 1)
     )
-    return prediction
+
+    lookback_start = max(3, n - 40)
+    best_mode = "MARKOV"
+    best_pred = None
+    best_score = -1.0
+
+    for mode_name, detector_fn in MARKET_DETECTORS.items():
+        hits = 0
+        total = 0
+        for j in range(lookback_start, n):
+            p = detector_fn(outcomes, j)
+            if p is not None:
+                total += 1
+                if p == outcomes[j]:
+                    hits += 1
+
+        accuracy = (hits / total) if total > 0 else 0.5
+        # Context weight so ZigZag wins in choppy/alternating markets and Trend/Flow in streaks
+        weight = 0.0
+        if mode_name == "ZIGZAG" and alt_ratio >= 0.65:
+            weight += 0.12
+        elif mode_name == "TREND" and alt_ratio <= 0.35:
+            weight += 0.12
+        elif mode_name == "FLOW" and 0.35 < alt_ratio < 0.65:
+            weight += 0.08
+
+        score = accuracy + weight
+        candidate_pred = detector_fn(outcomes, n)
+        if candidate_pred is not None and score > best_score:
+            best_score = score
+            best_mode = mode_name
+            best_pred = candidate_pred
+
+    if best_pred is None:
+        best_pred = _opposite(outcomes[-1]) if alt_ratio >= 0.5 else outcomes[-1]
+        best_mode = "ZIGZAG" if alt_ratio >= 0.5 else "TREND"
+
+    with state_lock:
+        active_market_mode = best_mode
+
+    logging.info(
+        f"Market Engine -> Mode: {best_mode} | Score: {best_score:.2f} | "
+        f"AltRatio: {alt_ratio:.0%} | Prediction: {best_pred}"
+    )
+    return best_pred
 
 
 def get_next_issue_str(current_issue_str):
@@ -344,13 +385,15 @@ def format_period_display(issue_str):
 
 def build_signal_text(target_issue_str, prediction, sig_num):
     period_display = format_period_display(target_issue_str)
+    with state_lock:
+        mode_lbl = active_market_mode
     return (
         "🎯 *WINGO 30S LIVE SIGNAL* 🎯\n\n"
-        f"🔢 Signal #{sig_num}\n"
+        f"🔢 Signal #{sig_num} | 📊 Mode: *{mode_lbl}*\n"
         f"📡 Period: `{period_display}`\n"
         f"🎯 Prediction: *{prediction}*\n"
         "⏳ Waiting for result...\n\n"
-        "🔮 YX Trader Ai Prediction"
+        "🔮 মাহাদি এনএক্স ডিআরকে বট"
     )
 
 
@@ -362,17 +405,18 @@ def build_result_text(issue_str, number, actual_result, status, pred_text, sig_n
         t_loss = total_losses
         h_win = highest_win_streak
         h_loss = highest_loss_streak
+        mode_lbl = active_market_mode
 
     return (
         "🎯 *WINGO 30S LIVE SIGNAL* 🎯\n\n"
-        f"🔢 Signal #{sig_num}\n"
+        f"🔢 Signal #{sig_num} | 📊 Mode: *{mode_lbl}*\n"
         f"📡 Period: `{period_display}`\n"
         f"🎯 Prediction: *{pred_text}*\n"
         f"🔢 Number: *{number}* ({actual_result})\n"
         f"🔥 STATUS: *{status}*\n\n"
         f"📊 Total: {t_sig} | ✅ W: {t_win} | ❌ L: {t_loss}\n"
         f"🏆 Max Win Streak: {h_win} | 💀 Max Loss Streak: {h_loss}\n\n"
-        "🔮 YX Trader Ai Prediction"
+        "🔮 মাহাদি এনএক্স ডিআরকে বট"
     )
 
 
@@ -456,7 +500,6 @@ def broadcast_result(issue_str, number, actual_result, status, pred_text, sig_nu
 
 
 def send_instant_snapshot(chat_id):
-    """Send current/next period signal to a requesting chat without resetting auto-loop state."""
     cid = str(chat_id).strip()
     register_chat(cid)
 
@@ -467,8 +510,7 @@ def send_instant_snapshot(chat_id):
 
     issue_number, _ = history[-1]
     next_issue = get_next_issue_str(issue_number)
-    numbers = [n for _, n in history]
-    pred = analyze_patterns(numbers)
+    pred = analyze_patterns(history)
 
     with state_lock:
         cur_sig_num = total_signals if total_signals > 0 else 1
@@ -510,15 +552,7 @@ def handle_start(message):
     with state_lock:
         signals_enabled = True
 
-    text = (
-        "🤖 *YX Trader Ai Signal Bot* চালু আছে!\n\n"
-        "এই চ্যাট ও যুক্ত গ্রুপে *আনলিমিটেড* অটো WinGo 30S সিগন্যাল ও WIN/LOSS রেজাল্ট চলতে থাকবে।\n"
-        "বাটন বা কমান্ড ব্যবহার করুন:\n"
-        "• `/signal` — সাথে সাথে সিগন্যাল দেখুন\n"
-        "• `/status` — টোটাল সিগন্যাল, উইন/লস ও স্ট্রিক দেখুন\n"
-        "• `/stop` — অটো সিগন্যাল বিরতি দিন"
-    )
-    bot.reply_to(message, text, parse_mode="Markdown", reply_markup=get_control_markup())
+    bot.reply_to(message, get_welcome_message(), parse_mode="Markdown", reply_markup=get_control_markup())
     send_instant_snapshot(message.chat.id)
 
 
@@ -563,8 +597,7 @@ def handle_new_member(message):
         if bot_id and member.id == bot_id:
             bot.send_message(
                 message.chat.id,
-                "🤖 ধন্যবাদ! এই গ্রুপে *YX Trader Ai Signal Bot* যুক্ত হয়েছে।\n"
-                "এখানে আনলিমিটেড সিগন্যাল ও WIN/LOSS রেজাল্ট আসবে:",
+                get_welcome_message(),
                 parse_mode="Markdown",
                 reply_markup=get_control_markup()
             )
@@ -591,6 +624,7 @@ def handle_callback_buttons(call):
             with state_lock:
                 signals_enabled = True
             bot.answer_callback_query(call.id, "▶️ আনলিমিটেড অটো সিগন্যাল চালু!")
+            bot.send_message(chat_id, get_welcome_message(), parse_mode="Markdown", reply_markup=get_control_markup())
             send_instant_snapshot(chat_id)
 
         elif call.data == "stop_signal":
@@ -618,6 +652,7 @@ def handle_callback_buttons(call):
 
 def start_telegram_polling():
     logging.info("Telegram polling thread started.")
+    conflict_wait = 10
     while True:
         try:
             bot.infinity_polling(
@@ -626,11 +661,13 @@ def start_telegram_polling():
                 skip_pending=True,
                 allowed_updates=["message", "callback_query", "chat_member", "my_chat_member"]
             )
+            conflict_wait = 10
         except ApiTelegramException as e:
             err_str = str(e)
             if "409" in err_str or "conflict" in err_str.lower():
-                logging.warning("Telegram 409 conflict detected; waiting 12s before re-syncing...")
-                time.sleep(12)
+                logging.warning(f"Telegram 409 conflict detected; waiting {conflict_wait}s before re-syncing...")
+                time.sleep(conflict_wait)
+                conflict_wait = min(30, conflict_wait + 5)
                 cleanup_webhook_safely()
             else:
                 logging.error(f"Telegram polling error: {e}. Retrying in 5s...")
@@ -662,7 +699,6 @@ def run_auto_system():
 
             if history:
                 issue_number, number = history[-1]
-                numbers = [n for _, n in history]
                 next_issue = get_next_issue_str(issue_number)
 
                 with state_lock:
@@ -674,7 +710,7 @@ def run_auto_system():
                     cur_sig_num = total_signals
 
                 if is_first:
-                    pred = analyze_patterns(numbers)
+                    pred = analyze_patterns(history)
                     with state_lock:
                         last_processed_issue = issue_number
                         target_issue = next_issue
@@ -687,7 +723,6 @@ def run_auto_system():
                     current_issue_num = issue_to_int(issue_number)
                     target_issue_num = issue_to_int(cur_target)
 
-                    # Evaluate result when new issue arrives
                     if cur_pred is not None and (
                         target_issue_num is None
                         or current_issue_num is None
@@ -699,8 +734,7 @@ def run_auto_system():
                         record_outcome(is_win)
                         broadcast_result(issue_number, number, actual_result, status, cur_pred, cur_sig_num)
 
-                    # Always generate & broadcast unlimited next period signal
-                    pred = analyze_patterns(numbers)
+                    pred = analyze_patterns(history)
                     with state_lock:
                         last_processed_issue = issue_number
                         target_issue = next_issue
