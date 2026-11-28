@@ -9,15 +9,15 @@ from telebot import types
 from telebot.apihelper import ApiTelegramException
 
 # ==========================================
-# CONFIGURATION (PRIVATE CHANNEL SET)
+# CONFIGURATION
 # ==========================================
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
 
-# Private channel invite link & numeric channel ID (-100xxxxxxxxxx)
+# Private channel invite link & auto-detected channel ID (-100xxxxxxxxxx)
 FORCE_CHANNEL_URL = "https://t.me/+KiTyaxnZGzs5NTNl"
-FORCE_CHANNEL_ID = ""  # Put your private channel's -100xxxxxxxxxx ID here once known (bot must be Admin in channel)
+FORCE_CHANNEL_ID = ""  # Auto-detected when bot is added as Admin in the private channel, or set "-100..." here
 ENABLE_CHANNEL_LOCK = True
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
@@ -80,15 +80,19 @@ def start_web_server():
 
 
 def start_self_keepalive():
-    """Light internal ping every 4 minutes to keep service warm alongside UptimeRobot."""
+    """Pings external Render URL if available, else local port, every 4 minutes."""
     port = int(os.environ.get("PORT", 10000))
-    url = f"http://127.0.0.1:{port}/"
+    external_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    target_url = f"{external_url}/" if external_url else f"http://127.0.0.1:{port}/"
     time.sleep(20)
     while True:
         try:
-            requests.get(url, timeout=5)
+            requests.get(target_url, timeout=10)
         except Exception:
-            pass
+            try:
+                requests.get(f"http://127.0.0.1:{port}/", timeout=5)
+            except Exception:
+                pass
         time.sleep(240)
 
 
@@ -102,6 +106,8 @@ pending_prediction = None
 target_issue = None
 signal_message_ids = {}  # {chat_id: message_id}
 signals_enabled = True
+
+detected_channel_id = str(FORCE_CHANNEL_ID).strip() if FORCE_CHANNEL_ID else ""
 
 # Market mode: "AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"
 forced_market_mode = "AUTO"
@@ -133,11 +139,24 @@ if GROUP_ID and str(GROUP_ID).strip():
 # PRIVATE CHANNEL LOCK & VERIFICATION HELPERS
 # ==========================================
 
-def is_channel_id_ready():
-    if not ENABLE_CHANNEL_LOCK:
-        return False
-    cid = str(FORCE_CHANNEL_ID or "").strip()
-    return bool(cid) and (cid.startswith("-100") or cid.startswith("@"))
+def set_detected_channel(cid):
+    global detected_channel_id
+    if cid is None:
+        return
+    s = str(cid).strip()
+    if s.startswith("-100") or s.startswith("@"):
+        with state_lock:
+            if not detected_channel_id:
+                detected_channel_id = s
+                logging.info(f"Auto-detected channel ID: {detected_channel_id}")
+
+
+def get_effective_channel_id():
+    with state_lock:
+        if detected_channel_id:
+            return detected_channel_id
+    cfg = str(FORCE_CHANNEL_ID or "").strip()
+    return cfg if cfg else None
 
 
 def check_user_in_channel(user_id):
@@ -145,12 +164,14 @@ def check_user_in_channel(user_id):
         return True
     if not ENABLE_CHANNEL_LOCK:
         return True
-    if not is_channel_id_ready():
+
+    ch_id = get_effective_channel_id()
+    if not ch_id:
+        # Channel ID not yet discovered; do not block user from using the bot
         with state_lock:
             verified_users.add(int(user_id))
         return True
 
-    ch_id = str(FORCE_CHANNEL_ID).strip()
     try:
         member = bot.get_chat_member(ch_id, int(user_id))
         status = getattr(member, "status", "")
@@ -164,21 +185,26 @@ def check_user_in_channel(user_id):
             return True
         return False
     except ApiTelegramException as e:
-        logging.warning(f"Private channel membership check error for user {user_id}: {e}")
+        err_msg = str(e).lower()
+        logging.warning(f"Channel membership check error for user {user_id} on {ch_id}: {e}")
+        if "chat not found" in err_msg or "member list is inaccessible" in err_msg:
+            with state_lock:
+                verified_users.add(int(user_id))
+            return True
         with state_lock:
             if int(user_id) in verified_users:
                 return True
         return False
     except Exception as e:
         logging.warning(f"Unexpected channel check error: {e}")
-        return False
+        return True
 
 
 def get_lock_markup():
     markup = types.InlineKeyboardMarkup(row_width=1)
     ch_url = FORCE_CHANNEL_URL if FORCE_CHANNEL_URL else "https://t.me/+KiTyaxnZGzs5NTNl"
     markup.add(
-        types.InlineKeyboardButton("📢 প্রাইভেট চ্যানেল জয়েন করুন", url=ch_url),
+        types.InlineKeyboardButton("📢 চ্যানেল জয়েন করুন", url=ch_url),
         types.InlineKeyboardButton("✅ ভেরিফাই করুন", callback_data="verify_channel"),
     )
     return markup
@@ -187,7 +213,7 @@ def get_lock_markup():
 def send_lock_prompt(chat_id, reply_to_msg=None):
     text = (
         "🔒 *বট লকড!* 🔒\n\n"
-        "নিচের প্রাইভেট চ্যানেলটি জয়েন করে *ভেরিফাই* ক্লিক করো।\n"
+        "নিচের চ্যানেলটি জয়েন করে *ভেরিফাই* ক্লিক করো।\n"
         "চ্যানেলে যুক্ত হওয়ার পর নিচের *✅ ভেরিফাই করুন* বাটনে চাপলেই বট আনলক হয়ে যাবে!"
     )
     if reply_to_msg is not None:
@@ -197,6 +223,9 @@ def send_lock_prompt(chat_id, reply_to_msg=None):
 
 
 def ensure_user_unlocked(message_or_call, is_callback=False):
+    if not ENABLE_CHANNEL_LOCK:
+        return True
+
     if is_callback:
         user_id = message_or_call.from_user.id
         chat_id = message_or_call.message.chat.id if message_or_call.message else user_id
@@ -206,7 +235,7 @@ def ensure_user_unlocked(message_or_call, is_callback=False):
             return True
         bot.answer_callback_query(
             message_or_call.id,
-            "🔒 আগে প্রাইভেট চ্যানেল জয়েন করে ভেরিফাই করুন!",
+            "🔒 আগে চ্যানেল জয়েন করে ভেরিফাই করুন!",
             show_alert=True
         )
         send_lock_prompt(chat_id)
@@ -359,7 +388,6 @@ def _opposite(side):
 
 
 def _pred_zigzag_market(outcomes, idx):
-    """Detects alternating BIG/SMALL zigzag rhythm."""
     if idx < 2:
         return None
     if outcomes[idx - 1] != outcomes[idx - 2]:
@@ -368,7 +396,6 @@ def _pred_zigzag_market(outcomes, idx):
 
 
 def _pred_trend_market(outcomes, idx):
-    """Detects continuation trend when a side repeats."""
     if idx < 2:
         return None
     if outcomes[idx - 1] == outcomes[idx - 2]:
@@ -377,7 +404,6 @@ def _pred_trend_market(outcomes, idx):
 
 
 def _pred_flow_market(outcomes, idx):
-    """Detects local flow rhythm (double pairs or two-one flow)."""
     if idx < 3:
         return None
     if idx >= 4 and outcomes[idx - 1] == outcomes[idx - 2] and outcomes[idx - 3] == outcomes[idx - 4]:
@@ -388,7 +414,6 @@ def _pred_flow_market(outcomes, idx):
 
 
 def _pred_markov_market(outcomes, idx):
-    """First-order Markov transition prediction up to index `idx`."""
     if idx < 2:
         return None
     last_side = outcomes[idx - 1]
@@ -677,9 +702,11 @@ def build_full_status_text():
         t_issue = target_issue or "N/A"
         h_count = last_history_count
         v_list = ", ".join(sorted(verified_chats)) if verified_chats else "None yet"
+        ch_id_disp = detected_channel_id or "Auto-detecting"
 
     return (
         f"✅ *Bot Status:* Active | Auto Signal: *{active_flag}*\n"
+        f"📢 Channel Lock ID: `{ch_id_disp}`\n"
         f"📡 Last Completed Issue: `{l_issue}`\n"
         f"🎯 Active Target Period: `{t_issue}`\n"
         f"📊 Latest results from API: *{h_count}*\n"
@@ -697,8 +724,11 @@ def handle_start(message):
     global signals_enabled
     register_chat(message.chat.id)
 
-    if not ensure_user_unlocked(message, is_callback=False):
-        return
+    if ENABLE_CHANNEL_LOCK and message.chat.type == "private":
+        user_id = message.from_user.id if message.from_user else message.chat.id
+        if not check_user_in_channel(user_id):
+            send_lock_prompt(message.chat.id, reply_to_msg=message)
+            return
 
     with state_lock:
         signals_enabled = True
@@ -732,7 +762,7 @@ def handle_stop_cmd(message):
         signals_enabled = False
     bot.reply_to(
         message,
-        "⏸ আনলিমিটেড অটো সিগন্যাল বিরতি দেওয়া হয়েছে। আবার 24/7 চালু করতে `/start` বা `▶️ Start Auto` চাপুন।",
+        "⏸ আনলিমিটেড অটো সিগন্যাল বিরতি দেওয়া হয়েছে। আবার চালু করতে `/start` বা `▶️ Start Auto` চাপুন।",
         parse_mode="Markdown",
         reply_markup=get_control_markup()
     )
@@ -773,6 +803,9 @@ def handle_mode_cmd(message):
 @bot.message_handler(content_types=["new_chat_members"])
 def handle_new_member(message):
     register_chat(message.chat.id)
+    if message.chat and message.chat.type == "channel":
+        set_detected_channel(message.chat.id)
+
     try:
         bot_id = bot.get_me().id
     except Exception:
@@ -799,6 +832,24 @@ def handle_new_member(message):
                 pass
 
 
+@bot.my_chat_member_handler()
+def handle_my_chat_member(update):
+    """Auto-detects private channel ID when bot is promoted/added to channel."""
+    try:
+        chat = getattr(update, "chat", None)
+        new_member = getattr(update, "new_chat_member", None)
+        status = getattr(new_member, "status", "")
+        if chat and chat.id:
+            if chat.type == "channel":
+                set_detected_channel(chat.id)
+                if status in ("administrator", "creator", "member"):
+                    notify_admin_event(f"বট প্রাইভেট চ্যানেলে যুক্ত হয়েছে! Channel ID: `{chat.id}`")
+            else:
+                register_chat(chat.id)
+    except Exception as e:
+        logging.debug(f"my_chat_member_handler note: {e}")
+
+
 @bot.chat_member_handler()
 def handle_chat_member_update(update):
     """Tracks users joining or leaving the configured private channel/group."""
@@ -807,7 +858,10 @@ def handle_chat_member_update(update):
         user = getattr(update.new_chat_member, "user", None)
         chat = getattr(update, "chat", None)
         if chat and chat.id:
-            register_chat(chat.id)
+            if chat.type == "channel":
+                set_detected_channel(chat.id)
+            else:
+                register_chat(chat.id)
         if user and new_status in ("member", "administrator", "creator"):
             with state_lock:
                 verified_users.add(int(user.id))
@@ -816,13 +870,22 @@ def handle_chat_member_update(update):
         logging.debug(f"chat_member_handler note: {e}")
 
 
+@bot.channel_post_handler(func=lambda msg: True)
+def handle_channel_post(message):
+    if message.chat and message.chat.id:
+        set_detected_channel(message.chat.id)
+
+
 @bot.message_handler(func=lambda msg: True, content_types=["text"])
 def handle_any_group_or_private_message(message):
     if message.chat and message.chat.id is not None:
-        cid = str(message.chat.id).strip()
-        if cid:
-            with state_lock:
-                active_chats.add(cid)
+        if message.chat.type == "channel":
+            set_detected_channel(message.chat.id)
+        else:
+            cid = str(message.chat.id).strip()
+            if cid:
+                with state_lock:
+                    active_chats.add(cid)
 
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -850,7 +913,7 @@ def handle_callback_buttons(call):
             else:
                 bot.answer_callback_query(
                     call.id,
-                    "❌ এখনো প্রাইভেট চ্যানেলে জয়েন করা হয়নি! আগে চ্যানেল জয়েন করে ভেরিফাই করুন।",
+                    "❌ এখনো চ্যানেলে জয়েন করা হয়নি! আগে চ্যানেল জয়েন করে ভেরিফাই করুন।",
                     show_alert=True
                 )
             return
@@ -911,7 +974,7 @@ def start_telegram_polling():
                 timeout=15,
                 long_polling_timeout=10,
                 skip_pending=True,
-                allowed_updates=["message", "callback_query", "chat_member", "my_chat_member"]
+                allowed_updates=["message", "callback_query", "chat_member", "my_chat_member", "channel_post"]
             )
             conflict_wait = 10
         except ApiTelegramException as e:
