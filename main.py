@@ -278,6 +278,7 @@ def get_admin_request_markup(req_id):
 def get_secret_admin_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
+        types.InlineKeyboardButton("📥 Pending Requests", callback_data="sec_pending_reqs"),
         types.InlineKeyboardButton("🪙 +100 Coins (Admin)", callback_data="sec_add_100"),
         types.InlineKeyboardButton("♻️ Reset Stats", callback_data="sec_reset_stats"),
         types.InlineKeyboardButton("📡 Force Signal Now", callback_data="sec_force_sig"),
@@ -502,7 +503,7 @@ def build_secret_admin_panel_text(admin_uid):
         "╔══════════════════════════════╗\n"
         "       🕵️ *SECRET ADMIN CONSOLE* 🕵️\n"
         "╚══════════════════════════════╝\n\n"
-        f"• *Admin Coins:* `{coins}` | *Refers:* `{ref_cnt}`\n"
+        f"• *Admin ID:* `{admin_uid}` | *Coins:* `{coins}` | *Refers:* `{ref_cnt}`\n"
         f"• *Pending Coin Requests:* `{pending_cnt}`\n"
         f"• *Verified Users:* `{v_users}` | *Join Reqs:* `{j_reqs}`\n"
         f"• *Active Signal Chats:* `{active_c}`\n"
@@ -510,6 +511,43 @@ def build_secret_admin_panel_text(admin_uid):
         f"• *Bkash number:* `{BKASH_NUMBER}`\n\n"
         + format_stats_block()
     )
+
+
+def send_pending_requests_to_admin(chat_id):
+    with state_lock:
+        reqs = list(pending_coin_requests.values())
+
+    if not reqs:
+        bot.send_message(chat_id, "📭 বর্তমানে কোনো পেন্ডিং কয়েন রিকোয়েস্ট নেই।", parse_mode="Markdown")
+        return
+
+    for r in reqs:
+        caption = (
+            "📥 *PENDING COIN REQUEST*\n"
+            f"• *Req ID:* `{r['req_id']}`\n"
+            f"• *User ID:* `{r['user_id']}` (@{r['username']})\n"
+            f"• *Coins:* `{r['coins']}`\n"
+            f"• *Price:* `{r['bdt']:.2f} Taka`\n"
+            f"• *Sender Number:* `{r['sender_number']}`"
+        )
+        try:
+            if r.get("photo_file_id"):
+                bot.send_photo(
+                    chat_id,
+                    r["photo_file_id"],
+                    caption=caption,
+                    parse_mode="Markdown",
+                    reply_markup=get_admin_request_markup(r["req_id"])
+                )
+            else:
+                bot.send_message(
+                    chat_id,
+                    caption,
+                    parse_mode="Markdown",
+                    reply_markup=get_admin_request_markup(r["req_id"])
+                )
+        except Exception as e:
+            logging.warning(f"Failed sending pending request {r['req_id']}: {e}")
 
 
 def format_stats_block():
@@ -1005,7 +1043,6 @@ def handle_secret_admin_command(message):
     parts = raw.split()
     uid = message.from_user.id if message.from_user else None
 
-    # Strictly secret: only ADMIN_ID + exact PIN unlocks admin console
     if uid is None or int(uid) != int(ADMIN_ID):
         return
     if len(parts) < 2 or parts[1].strip() != SECRET_ADMIN_PIN:
@@ -1052,7 +1089,7 @@ def handle_start(message):
         bot.send_message(
             message.chat.id,
             "⚡ *গুরুত্বপূর্ণ নিয়ম:*\n"
-            "• সিগন্যাল চালু করতে *🟢 Signal ON* চাপুন।\n"
+            "• অটো সিগন্যাল চালু করতে *🟢 Signal ON* চাপুন।\n"
             f"• কয়েন কিনতে *💳 Buy Coins* চাপুন (`100 Coins = 10 Taka`, bKash: `{BKASH_NUMBER}`)।",
             parse_mode="Markdown",
             reply_markup=get_control_inline_markup()
@@ -1460,7 +1497,10 @@ def handle_callback_buttons(call):
         if call.data and call.data.startswith("sec_"):
             if int(user_id) != int(ADMIN_ID):
                 return
-            if call.data == "sec_add_100":
+            if call.data == "sec_pending_reqs":
+                bot.answer_callback_query(call.id, "📥 Loading pending requests...")
+                send_pending_requests_to_admin(chat_id)
+            elif call.data == "sec_add_100":
                 with state_lock:
                     user_coins[int(user_id)] = user_coins.get(int(user_id), 0) + 100
                 bot.answer_callback_query(call.id, "🪙 +100 Coins added!")
