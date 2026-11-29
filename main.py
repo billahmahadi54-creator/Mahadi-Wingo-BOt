@@ -62,7 +62,7 @@ def get_bot_username():
 
 
 def resolve_polling_conflict_once():
-    """Clears webhook and drains stale getUpdates offset so 409 conflict cannot linger."""
+    """Clears webhook and drains stale updates so 409 conflicts settle cleanly."""
     try:
         bot.remove_webhook()
     except Exception:
@@ -75,8 +75,6 @@ def resolve_polling_conflict_once():
     except Exception:
         pass
 
-
-resolve_polling_conflict_once()
 
 # Public slash commands only (/admin mahadi is intentionally kept secret and hidden from menu)
 try:
@@ -119,7 +117,7 @@ def start_self_keepalive():
     port = int(os.environ.get("PORT", 10000))
     external_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
     target_url = f"{external_url}/" if external_url else f"http://127.0.0.1:{port}/"
-    time.sleep(20)
+    time.sleep(25)
     while True:
         try:
             requests.get(target_url, timeout=10)
@@ -231,7 +229,7 @@ def credit_referral_if_eligible(referred_user_id):
                 "আপনার রেফার লিংক দিয়ে একজন ইউজার চ্যানেল ভেরিফাই করেছে।\n"
                 f"🪙 *প্রাপ্তি:* `+{REFERRAL_REWARD_COINS} Coins`\n"
                 f"💰 *বর্তমান ব্যালেন্স:* `{new_bal} Coins`\n\n"
-                f"📱 *bKash:* `{BKASH_NUMBER}`",
+                f"📱 *Bkash number:* `{BKASH_NUMBER}`",
                 parse_mode="Markdown",
                 reply_markup=get_reply_menu_keyboard()
             )
@@ -910,7 +908,6 @@ def _safe_send_message(cid, text, reply_markup=None):
         if "chat not found" in err_low or "bot was blocked" in err_low or "user is deactivated" in err_low:
             with state_lock:
                 interacted_chats.discard(cid)
-            logging.info(f"Chat {cid} not yet reachable on this bot token; waiting for activity.")
         else:
             logging.warning(f"Could not send message to Chat {cid}: {e}")
         return False
@@ -1041,7 +1038,6 @@ def handle_secret_admin_command(message):
     parts = raw.split()
     uid = message.from_user.id if message.from_user else None
 
-    # Strictly secret: only respond to authorized admin with exact secret passphrase "mahadi"
     if uid is None or int(uid) != int(ADMIN_ID):
         return
     if len(parts) < 2 or parts[1] != SECRET_ADMIN_KEY:
@@ -1360,7 +1356,6 @@ def handle_callback_buttons(call):
     ensure_user_wallet(user_id)
 
     try:
-        # Secret admin callbacks strictly gated to ADMIN_ID
         if call.data and call.data.startswith("sec_"):
             if int(user_id) != int(ADMIN_ID):
                 return
@@ -1459,14 +1454,18 @@ def handle_callback_buttons(call):
 # ==========================================
 
 def start_telegram_polling():
+    # Give previous deploy container time to shut down cleanly
+    time.sleep(12)
+    resolve_polling_conflict_once()
     logging.info("Telegram polling thread started.")
-    conflict_wait = 10
+
+    conflict_wait = 15
     while True:
         try:
             bot.infinity_polling(
                 timeout=15,
                 long_polling_timeout=10,
-                skip_pending=True,
+                skip_pending=False,
                 allowed_updates=[
                     "message",
                     "callback_query",
@@ -1476,18 +1475,14 @@ def start_telegram_polling():
                     "chat_join_request",
                 ]
             )
-            conflict_wait = 10
+            conflict_wait = 15
         except ApiTelegramException as e:
             err_str = str(e)
             if "409" in err_str or "conflict" in err_str.lower():
-                logging.warning(f"409 conflict detected; resolving session & waiting {conflict_wait}s...")
-                try:
-                    bot.stop_polling()
-                except Exception:
-                    pass
+                logging.warning(f"409 conflict detected; waiting {conflict_wait}s for previous instance to release...")
                 time.sleep(conflict_wait)
                 resolve_polling_conflict_once()
-                conflict_wait = min(30, conflict_wait + 5)
+                conflict_wait = min(45, conflict_wait + 10)
             else:
                 logging.error(f"Telegram polling error: {e}. Retrying in 5s...")
                 time.sleep(5)
