@@ -14,28 +14,20 @@ from telebot.apihelper import ApiTelegramException
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
-SECRET_ADMIN_KEY = "mahadi"
+
+SECRET_ADMIN_CMD = "/admnmahadi"
+SECRET_ADMIN_PIN = "22110"
 
 BKASH_NUMBER = "01750910080"
+COINS_PER_UNIT = 100
+BDT_PER_UNIT = 10.0  # 100 coins = 10 taka
 
 # Private channel invite link & ID (for private bot users ONLY; never for groups)
 FORCE_CHANNEL_URL = "https://t.me/+KiTyaxnZGzs5NTNl"
 FORCE_CHANNEL_ID = ""  # Auto-detected when bot is Admin or receives join request/post
 ENABLE_PRIVATE_CHANNEL_LOCK = True
 
-# Referral & Premium Signal Coin Pricing
 REFERRAL_REWARD_COINS = 50
-PREMIUM_PACKAGES = {
-    "pack_5_win": {"wins": 5, "cost": 50, "label": "5 Guaranteed WIN Signals"},
-    "pack_10_win": {"wins": 10, "cost": 100, "label": "10 Guaranteed WIN Signals"},
-    "pack_20_win": {"wins": 20, "cost": 180, "label": "20 Guaranteed WIN Signals"},
-}
-
-COIN_TOPUP_PACKS = [
-    {"coins": 50, "bdt": "50 BDT", "tag": "Starter (5 WIN Pack)"},
-    {"coins": 100, "bdt": "95 BDT", "tag": "Pro (10 WIN Pack)"},
-    {"coins": 200, "bdt": "180 BDT", "tag": "VIP (20+ WIN Pack)"},
-]
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
 CHECK_INTERVAL = 3
@@ -76,14 +68,13 @@ def clear_webhook_quietly():
 
 clear_webhook_quietly()
 
-# Public slash commands only (/admin mahadi is intentionally kept secret and hidden from menu)
+# Public slash commands only (secret admin command & pin are intentionally hidden)
 try:
     bot.set_my_commands([
-        types.BotCommand("start", "Start bot & verify channel (private)"),
+        types.BotCommand("start", "Welcome & verify channel (private)"),
         types.BotCommand("refer", "Get your referral link & 50 coin bonus"),
-        types.BotCommand("premium", "Buy guaranteed WIN signals with coins"),
-        types.BotCommand("on", "Turn ON auto signals in this chat/group"),
-        types.BotCommand("off", "Turn OFF auto signals in this chat/group"),
+        types.BotCommand("on", "Turn ON auto signals"),
+        types.BotCommand("off", "Turn OFF auto signals"),
         types.BotCommand("signal", "Get live WinGo 30S signal now"),
         types.BotCommand("stats", "Show total signals, win/loss & streaks"),
     ])
@@ -130,7 +121,7 @@ def start_self_keepalive():
 
 
 # ==========================================
-# GLOBAL STATE, COINS, REFERRAL & STATS
+# GLOBAL STATE, COINS, PURCHASE & STATS
 # ==========================================
 state_lock = threading.Lock()
 last_processed_issue = None
@@ -164,21 +155,21 @@ if ADMIN_ID:
 
 # Referral & Economy state
 user_coins = {}              # {user_id_int: int}
-user_premium_wins = {}       # {user_id_int: int} remaining guaranteed WIN signals
-active_premium_session = {}  # {user_id_int: bool} whether user has an active guaranteed-WIN tier
 pending_referrer_of = {}     # {referred_user_id_int: referrer_user_id_int}
 rewarded_referrals = set()   # set of referred_user_id_int already rewarded
 user_refer_count = {}        # {referrer_user_id_int: int}
 
+# Step-by-step coin purchase flow:
+# step: "WAITING_AMOUNT" | "WAITING_SCREENSHOT" | "WAITING_NUMBER"
+coin_buy_sessions = {}       # {user_id_int: dict}
+pending_coin_requests = {}   # {req_id_str: dict}
+coin_req_counter = 0
+
 # Chats that have interacted with THIS bot instance
 interacted_chats = set()
 
-# Per-chat signal ON/OFF state: {chat_id_str: bool}
+# Per-chat signal ON/OFF state: default False until user/group turns ON
 chat_signal_enabled = {}
-if GROUP_ID and str(GROUP_ID).strip():
-    chat_signal_enabled[str(GROUP_ID).strip()] = True
-if ADMIN_ID:
-    chat_signal_enabled[str(ADMIN_ID).strip()] = True
 
 
 def ensure_user_wallet(user_id):
@@ -186,10 +177,6 @@ def ensure_user_wallet(user_id):
     with state_lock:
         if uid not in user_coins:
             user_coins[uid] = 0
-        if uid not in user_premium_wins:
-            user_premium_wins[uid] = 0
-        if uid not in active_premium_session:
-            active_premium_session[uid] = False
         if uid not in user_refer_count:
             user_refer_count[uid] = 0
 
@@ -198,12 +185,11 @@ def get_user_wallet(user_id):
     ensure_user_wallet(user_id)
     uid = int(user_id)
     with state_lock:
-        return (
-            user_coins.get(uid, 0),
-            user_premium_wins.get(uid, 0),
-            user_refer_count.get(uid, 0),
-            bool(active_premium_session.get(uid, False)),
-        )
+        return user_coins.get(uid, 0), user_refer_count.get(uid, 0)
+
+
+def calculate_bdt_for_coins(coins_amount):
+    return (float(coins_amount) / float(COINS_PER_UNIT)) * BDT_PER_UNIT
 
 
 def build_refer_link(user_id):
@@ -212,7 +198,6 @@ def build_refer_link(user_id):
 
 
 def credit_referral_if_eligible(referred_user_id):
-    """Awards 50 coins to referrer once referred user joins/requests channel and verifies."""
     ref_uid = int(referred_user_id)
     referrer_id = None
     awarded = False
@@ -236,8 +221,7 @@ def credit_referral_if_eligible(referred_user_id):
                 "🎉 *নতুন রেফার বোনাস যুক্ত হয়েছে!*\n"
                 "আপনার রেফার লিংক দিয়ে একজন ইউজার চ্যানেল ভেরিফাই করেছে।\n"
                 f"🪙 *প্রাপ্তি:* `+{REFERRAL_REWARD_COINS} Coins`\n"
-                f"💰 *বর্তমান ব্যালেন্স:* `{new_bal} Coins`\n\n"
-                f"📱 *Bkash number:* `{BKASH_NUMBER}`",
+                f"💰 *বর্তমান ব্যালেন্স:* `{new_bal} Coins`",
                 parse_mode="Markdown",
                 reply_markup=get_reply_menu_keyboard()
             )
@@ -253,16 +237,12 @@ def credit_referral_if_eligible(referred_user_id):
 def get_reply_menu_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.add(
-        types.KeyboardButton("🔗 Get Refer Link"),
-        types.KeyboardButton("💎 Buy Premium Signals"),
-    )
-    kb.add(
-        types.KeyboardButton("🪙 My Coins"),
         types.KeyboardButton("💳 Buy Coins"),
+        types.KeyboardButton("🪙 My Coins"),
     )
     kb.add(
+        types.KeyboardButton("🔗 Get Refer Link"),
         types.KeyboardButton("🎯 Live Signal"),
-        types.KeyboardButton("📊 Stats"),
     )
     kb.add(
         types.KeyboardButton("🟢 Signal ON"),
@@ -270,40 +250,27 @@ def get_reply_menu_keyboard():
     )
     kb.add(
         types.KeyboardButton("📜 Last 10"),
+        types.KeyboardButton("📊 Stats"),
     )
     return kb
-
-
-def get_premium_packages_markup():
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(
-        types.InlineKeyboardButton("⚡ 5 Guaranteed WIN Signals — 50 Coins", callback_data="buy_pack_5_win"),
-        types.InlineKeyboardButton("🔥 10 Guaranteed WIN Signals — 100 Coins", callback_data="buy_pack_10_win"),
-        types.InlineKeyboardButton("👑 20 Guaranteed WIN Signals — 180 Coins", callback_data="buy_pack_20_win"),
-        types.InlineKeyboardButton("💳 Buy Coins (Bkash)", callback_data="inline_buy_coins"),
-        types.InlineKeyboardButton("🔗 Get Refer Link (+50 Coins)", callback_data="inline_refer"),
-    )
-    return markup
-
-
-def get_buy_coins_markup():
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(
-        types.InlineKeyboardButton("💎 Buy Premium WIN Signals", callback_data="inline_premium"),
-        types.InlineKeyboardButton("🔗 Get Refer Link (+50 Coins)", callback_data="inline_refer"),
-    )
-    return markup
 
 
 def get_control_inline_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
-        types.InlineKeyboardButton("🔗 Get Refer Link", callback_data="inline_refer"),
-        types.InlineKeyboardButton("💎 Buy Premium Signals", callback_data="inline_premium"),
         types.InlineKeyboardButton("💳 Buy Coins", callback_data="inline_buy_coins"),
-        types.InlineKeyboardButton("🎯 Live Signal", callback_data="get_signal"),
+        types.InlineKeyboardButton("🔗 Get Refer Link", callback_data="inline_refer"),
         types.InlineKeyboardButton("🟢 Signal ON", callback_data="signal_on"),
         types.InlineKeyboardButton("🔴 Signal OFF", callback_data="signal_off"),
+    )
+    return markup
+
+
+def get_admin_request_markup(req_id):
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("✅ Approve (+Coins)", callback_data=f"adm_app_{req_id}"),
+        types.InlineKeyboardButton("❌ Reject", callback_data=f"adm_rej_{req_id}"),
     )
     return markup
 
@@ -311,7 +278,6 @@ def get_control_inline_markup():
 def get_secret_admin_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
-        types.InlineKeyboardButton("🪙 +50 Coins (Admin)", callback_data="sec_add_50"),
         types.InlineKeyboardButton("🪙 +100 Coins (Admin)", callback_data="sec_add_100"),
         types.InlineKeyboardButton("♻️ Reset Stats", callback_data="sec_reset_stats"),
         types.InlineKeyboardButton("📡 Force Signal Now", callback_data="sec_force_sig"),
@@ -395,9 +361,7 @@ def send_lock_prompt(chat_id, reply_to_msg=None):
         "       🔒 *বট লকড — CHANNEL LOCK* 🔒\n"
         "╚══════════════════════════════╝\n\n"
         "নিচের *প্রাইভেট চ্যানেলটি জয়েন বা জয়েন রিকোয়েস্ট পাঠিয়ে ভেরিফাই ক্লিক করো*।\n"
-        "ভেরিফাই সম্পন্ন হলে বট আনলক হবে এবং রেফারার *+50 Coins* পাবে!\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "⚡ *মাহাদি এনএক্স ডিআরকে প্রিমিয়াম সিস্টেম*"
+        "ভেরিফাই হলে প্রথমে ওয়েলকাম মেসেজ ও গুরুত্বপূর্ণ তথ্য দেখতে পাবেন।"
     )
     if reply_to_msg is not None:
         bot.reply_to(reply_to_msg, text, parse_mode="Markdown", reply_markup=get_lock_markup())
@@ -436,13 +400,13 @@ def check_access_allowed(message_or_call, is_callback=False):
 # CHAT SIGNAL TOGGLES, UI & STATS HELPERS
 # ==========================================
 
-def mark_chat_interacted(chat_id, enable_signals=True):
+def mark_chat_interacted(chat_id, enable_signals=False):
     cid = str(chat_id).strip()
     if cid:
         with state_lock:
             interacted_chats.add(cid)
-            if enable_signals:
-                chat_signal_enabled[cid] = True
+            if cid not in chat_signal_enabled:
+                chat_signal_enabled[cid] = bool(enable_signals)
 
 
 def set_chat_signal_state(chat_id, enabled):
@@ -461,92 +425,75 @@ def is_chat_signal_enabled(chat_id):
 
 def get_welcome_message(is_group=False, user_id=None):
     if is_group:
-        scope_txt = "👥 *Group Mode:* চ্যানেল লক ছাড়াই সরাসরি সিগন্যাল ও রেজাল্ট চালু আছে!"
-        wallet_line = ""
-    else:
-        coins, prem_wins, ref_cnt, _ = get_user_wallet(user_id or ADMIN_ID)
-        scope_txt = "🔐 *Private Mode:* চ্যানেল ভেরিফিকেশন সম্পন্ন ও আনলক হয়েছে!"
-        wallet_line = (
-            f"🪙 *Coins:* `{coins}`  |  💎 *Guaranteed WIN left:* `{prem_wins}`  |  👥 *Refers:* `{ref_cnt}`\n"
-            f"📱 *Bkash number:* `{BKASH_NUMBER}`\n"
+        return (
+            "╔══════════════════════════════╗\n"
+            "     ✨ *MAHADI NX DRK BOT — WELCOME* ✨\n"
+            "╚══════════════════════════════╝\n\n"
+            "স্বাগতম! এই বটে রয়েছে *WinGo 30S* অটো সিগন্যাল ও লাইভ স্ট্যাটাস সিস্টেম।\n\n"
+            "📌 *গুরুত্বপূর্ণ তথ্য:*\n"
+            "• অটো সিগন্যাল পেতে *🟢 Signal ON* অথবা `/on` চাপুন।\n"
+            "• বন্ধ করতে *🔴 Signal OFF* অথবা `/off` চাপুন।"
         )
+
+    coins, ref_cnt = get_user_wallet(user_id or ADMIN_ID)
+    sig_on = is_chat_signal_enabled(user_id or ADMIN_ID)
+    sig_txt = "🟢 ON" if sig_on else "🔴 OFF (চালু করতে 🟢 Signal ON চাপুন)"
 
     return (
         "╔══════════════════════════════╗\n"
-        "     ✨ *MAHADI NX DRK PREMIUM BOT* ✨\n"
+        "     ✨ *MAHADI NX DRK BOT — WELCOME* ✨\n"
         "╚══════════════════════════════╝\n\n"
-        "স্বাগতম মাহাদি ভাইয়ের প্রিমিয়াম বটে! এই বটে পেয়ে যাচ্ছেন সম্পূর্ণ ফ্রি সিগন্যাল। "
-        "আমি হচ্ছি মাহাদি ভাইয়ের ছোট ভাই *মাহাদি এনএক্স ডিআরকে বট*।\n\n"
-        f"{scope_txt}\n"
-        f"{wallet_line}"
-        "🎁 *Refer Bonus:* প্রতি সফল রেফারে *+50 Coins* দিয়ে Guaranteed WIN সিগন্যাল কিনুন!\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "নিচের কিবোর্ড মেনু থেকে *🔗 Get Refer Link*, *💎 Buy Premium Signals* ও *💳 Buy Coins* ব্যবহার করুন।"
+        "স্বাগতম মাহাদি ভাইয়ের প্রিমিয়াম বটে! আমি হচ্ছি মাহাদি ভাইয়ের ছোট ভাই *মাহাদি এনএক্স ডিআরকে বট*।\n\n"
+        "📌 *গুরুত্বপূর্ণ তথ্য:*\n"
+        f"• *Auto Signal:* `{sig_txt}`\n"
+        f"• *Your Coins:* `{coins}`  |  *Referrals:* `{ref_cnt}`\n"
+        f"• *Coin Rate:* `100 Coins = 10 Taka`\n"
+        f"• *Bkash number:* `{BKASH_NUMBER}`\n\n"
+        "নিচের মেনু থেকে *💳 Buy Coins*, *🔗 Get Refer Link* ও *🟢 Signal ON* ব্যবহার করুন।"
     )
 
 
+def start_buy_coins_flow(chat_id, user_id):
+    uid = int(user_id)
+    with state_lock:
+        coin_buy_sessions[uid] = {
+            "step": "WAITING_AMOUNT",
+            "coins": None,
+            "bdt": None,
+            "photo_file_id": None,
+            "sender_number": None,
+        }
+    text = (
+        "╔══════════════════════════════╗\n"
+        "          💳 *BUY COINS (BKASH)* 💳\n"
+        "╚══════════════════════════════╝\n\n"
+        f"📱 *Bkash number:* `{BKASH_NUMBER}`\n"
+        f"💰 *Price Rate:* `100 Coins = 10 Taka`\n\n"
+        "👉 *এন্টার অ্যামাউন্ট:* আপনি কত কয়েন নিতে চান, সেই অ্যামাউন্ট লিখে বটকে পাঠিয়ে দিন (যেমন: `100`, `200`, `500`)।"
+    )
+    bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=get_reply_menu_keyboard())
+
+
 def build_wallet_and_refer_text(user_id):
-    coins, prem_wins, ref_cnt, _ = get_user_wallet(user_id)
+    coins, ref_cnt = get_user_wallet(user_id)
     link = build_refer_link(user_id)
     return (
         "╔══════════════════════════════╗\n"
         "      🔗 *REFER & EARN 50 COINS* 🔗\n"
         "╚══════════════════════════════╝\n\n"
         f"🪙 *Your Balance:* `{coins} Coins`\n"
-        f"💎 *Guaranteed WIN Credits left:* `{prem_wins}`\n"
         f"👥 *Verified Referrals:* `{ref_cnt}`\n"
-        f"📱 *Bkash number:* `{BKASH_NUMBER}`\n\n"
+        f"💰 *Coin Rate:* `100 Coins = 10 Taka`\n\n"
         "📌 *আপনার রেফার লিংক:*\n"
         f"`{link}`\n\n"
-        "• লিংকে ক্লিক করে নতুন ইউজার চ্যানেলে জয়েন বা রিকোয়েস্ট দিয়ে ভেরিফাই করলেই আপনি পাবেন *+50 Coins*!\n"
-        "• *50 Coins* দিয়েই *5 Guaranteed WIN Signals* প্যাক নিতে পারবেন!"
+        "• লিংকে ক্লিক করে নতুন ইউজার চ্যানেলে জয়েন বা রিকোয়েস্ট দিয়ে ভেরিফাই করলেই আপনি পাবেন *+50 Coins*!"
     )
-
-
-def build_premium_shop_text(user_id):
-    coins, prem_wins, _, is_active = get_user_wallet(user_id)
-    status_lbl = "🟢 ACTIVE" if is_active and prem_wins > 0 else "⚪ INACTIVE"
-    return (
-        "╔══════════════════════════════╗\n"
-        "    💎 *BUY PREMIUM WIN SIGNALS* 💎\n"
-        "╚══════════════════════════════╝\n\n"
-        f"🪙 *Available Coins:* `{coins} Coins`\n"
-        f"🏆 *Guaranteed WIN Left:* `{prem_wins}` (`{status_lbl}`)\n"
-        f"📱 *Bkash number:* `{BKASH_NUMBER}`\n\n"
-        "📦 *প্যাকেজসমূহ (Guaranteed WIN Signals):*\n"
-        "• *5 WIN Signals* → `50 Coins`\n"
-        "• *10 WIN Signals* → `100 Coins`\n"
-        "• *20 WIN Signals* → `180 Coins`\n\n"
-        "💡 *নিয়ম:* লস হলে আপনার Guaranteed WIN ক্রেডিট **কমবে না**। শুধুমাত্র **WIN** হলেই ক্রেডিট ১ করে কমবে; নির্ধারিত সংখ্যক WIN পূর্ণ হলে সিগন্যাল প্যাক ফিনিশ হবে।"
-    )
-
-
-def build_buy_coins_text(user_id):
-    coins, prem_wins, _, _ = get_user_wallet(user_id)
-    lines = [
-        "╔══════════════════════════════╗",
-        "         💳 *BUY COINS (BKASH)* 💳",
-        "╚══════════════════════════════╝",
-        "",
-        f"🪙 *Current Coins:* `{coins} Coins`",
-        f"💎 *Guaranteed WIN Left:* `{prem_wins}`",
-        f"📱 *Bkash number:* `{BKASH_NUMBER}`",
-        "",
-        "💰 *Coin Packs:*",
-    ]
-    for p in COIN_TOPUP_PACKS:
-        lines.append(f"• `{p['coins']} Coins` → *{p['bdt']}* ({p['tag']})")
-    lines.extend([
-        "",
-        "1️⃣ উপরের বিকাশ নম্বর `` `01750910080` `` কপি করে *Send Money* করুন।",
-        "2️⃣ পেমেন্টের পর ট্রানজেকশন/স্ক্রিনশটসহ অ্যাডমিনকে মেসেজ দিন, কয়েন অ্যাড হয়ে গেলে *💎 Buy Premium Signals* থেকে প্যাক নিতে পারবেন।",
-    ])
-    return "\n".join(lines)
 
 
 def build_secret_admin_panel_text(admin_uid):
-    coins, prem_wins, ref_cnt, is_active = get_user_wallet(admin_uid)
+    coins, ref_cnt = get_user_wallet(admin_uid)
     with state_lock:
+        pending_cnt = len(pending_coin_requests)
         v_users = len(verified_private_users)
         j_reqs = len(join_requested_users)
         active_c = len([k for k, v in chat_signal_enabled.items() if v])
@@ -555,8 +502,9 @@ def build_secret_admin_panel_text(admin_uid):
         "╔══════════════════════════════╗\n"
         "       🕵️ *SECRET ADMIN CONSOLE* 🕵️\n"
         "╚══════════════════════════════╝\n\n"
-        f"• *Admin Coins:* `{coins}` | *Prem WIN:* `{prem_wins}` (`{'ON' if is_active else 'OFF'}`)\n"
-        f"• *Refers:* `{ref_cnt}` | *Verified Users:* `{v_users}` | *Join Reqs:* `{j_reqs}`\n"
+        f"• *Admin Coins:* `{coins}` | *Refers:* `{ref_cnt}`\n"
+        f"• *Pending Coin Requests:* `{pending_cnt}`\n"
+        f"• *Verified Users:* `{v_users}` | *Join Reqs:* `{j_reqs}`\n"
         f"• *Active Signal Chats:* `{active_c}`\n"
         f"• *Channel ID:* `{ch_id}`\n"
         f"• *Bkash number:* `{BKASH_NUMBER}`\n\n"
@@ -645,36 +593,6 @@ def reset_all_stats():
         current_loss_streak = 0
         highest_win_streak = 0
         highest_loss_streak = 0
-
-
-def settle_premium_win_outcome(user_id, is_win):
-    """
-    Guaranteed WIN accounting rule:
-    - Losses DO NOT deduct guaranteed WIN credits.
-    - Each WIN deducts 1 guaranteed WIN credit.
-    - When remaining guaranteed WIN reaches 0, the premium tier finishes.
-    Returns (had_active_tier, deducted_now, remaining_wins, just_finished).
-    """
-    uid = int(user_id)
-    with state_lock:
-        if not active_premium_session.get(uid, False):
-            return False, False, user_premium_wins.get(uid, 0), False
-
-        rem = user_premium_wins.get(uid, 0)
-        if rem <= 0:
-            active_premium_session[uid] = False
-            return False, False, 0, False
-
-        if not is_win:
-            # Loss does NOT count toward guaranteed WIN consumption
-            return True, False, rem, False
-
-        rem_after = rem - 1
-        user_premium_wins[uid] = rem_after
-        if rem_after <= 0:
-            active_premium_session[uid] = False
-            return True, True, 0, True
-        return True, True, rem_after, False
 
 
 # ==========================================
@@ -905,17 +823,15 @@ def format_period_display(issue_str):
     return issue_str[-5:] if len(issue_str) >= 5 else issue_str
 
 
-def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, prem_left=0):
+def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag):
     period_display = format_period_display(target_issue_str)
     with state_lock:
         mode_lbl = active_market_mode
     side_badge = "🔴 *BIG*" if prediction == "BIG" else "🟢 *SMALL*"
-    tier_line = f"💎 *Tier:* `GUARANTEED WIN` (`{prem_left} WIN left`)\n" if prem_left > 0 else ""
     return (
         "╔══════════════════════════════╗\n"
         "      🎯 *WINGO 30S LIVE SIGNAL* 🎯\n"
         "╚══════════════════════════════╝\n\n"
-        f"{tier_line}"
         f"🔢 *Signal:* `#{sig_num}`   |   ⚡ *Conf:* `{conf_pct}%`\n"
         f"🧠 *Pattern:* `{mode_lbl}` *({m_tag})*\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -978,9 +894,9 @@ def _safe_send_message(cid, text, reply_markup=None):
         return False
 
 
-def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, prem_left=0):
+def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag):
     cid = str(chat_id).strip()
-    message = build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, prem_left=prem_left)
+    message = build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag)
     return _safe_send_message(cid, message)
 
 
@@ -995,18 +911,8 @@ def broadcast_signal(target_issue_str, prediction, conf_pct, m_tag):
         sig_num = total_signals
 
     for cid in eligible_chats:
-        if not is_chat_signal_enabled(cid):
-            continue
-        prem_left = 0
-        if not cid.startswith("-"):
-            try:
-                uid = int(cid)
-                _, p_rem, _, p_act = get_user_wallet(uid)
-                if p_act and p_rem > 0:
-                    prem_left = p_rem
-            except ValueError:
-                pass
-        send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag, prem_left=prem_left)
+        if is_chat_signal_enabled(cid):
+            send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag)
 
 
 def broadcast_short_result(issue_str, is_win):
@@ -1016,37 +922,13 @@ def broadcast_short_result(issue_str, is_win):
 
     short_msg = build_short_result_text(issue_str, is_win)
     for cid in eligible_chats:
-        if not is_chat_signal_enabled(cid):
-            continue
-        _safe_send_message(cid, short_msg)
-
-        if not cid.startswith("-"):
-            try:
-                uid = int(cid)
-                had_tier, deducted_now, rem_left, just_finished = settle_premium_win_outcome(uid, is_win)
-                if had_tier:
-                    if not is_win:
-                        _safe_send_message(
-                            cid,
-                            f"🛡️ *Guaranteed WIN Protected:* Loss did not reduce your credit (`{rem_left} WIN left`)."
-                        )
-                    elif deducted_now and just_finished:
-                        _safe_send_message(
-                            cid,
-                            "🏁 *Guaranteed WIN Package Finished!* আপনার সব Guaranteed WIN সিগন্যাল সম্পন্ন হয়েছে।"
-                        )
-                    elif deducted_now:
-                        _safe_send_message(
-                            cid,
-                            f"💎 *WIN Counted!* Guaranteed WIN remaining: `{rem_left}`"
-                        )
-            except ValueError:
-                pass
+        if is_chat_signal_enabled(cid):
+            _safe_send_message(cid, short_msg)
 
 
 def send_instant_signal_to_one(chat_id):
     cid = str(chat_id).strip()
-    mark_chat_interacted(cid, enable_signals=True)
+    mark_chat_interacted(cid, enable_signals=False)
     history = fetch_history()
     if not history:
         _safe_send_message(cid, "⚠️ API থেকে এখন ডেটা পাওয়া যাচ্ছে না, একটু পর আবার চেষ্টা করুন।")
@@ -1059,17 +941,7 @@ def send_instant_signal_to_one(chat_id):
     with state_lock:
         cur_sig_num = total_signals if total_signals > 0 else 1
 
-    prem_left = 0
-    if not cid.startswith("-"):
-        try:
-            uid = int(cid)
-            _, p_rem, _, p_act = get_user_wallet(uid)
-            if p_act and p_rem > 0:
-                prem_left = p_rem
-        except ValueError:
-            pass
-
-    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, conf_pct, m_tag, prem_left=prem_left)
+    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, conf_pct, m_tag)
     if not ok:
         _safe_send_message(
             cid,
@@ -1089,9 +961,9 @@ def build_full_status_text(chat_id, user_id=None):
     state_badge = "🟢 ON" if chat_on else "🔴 OFF"
     wallet_part = ""
     if user_id and not cid.startswith("-"):
-        coins, prem_wins, ref_cnt, _ = get_user_wallet(user_id)
+        coins, ref_cnt = get_user_wallet(user_id)
         wallet_part = (
-            f"• *Coins:* `{coins}` | *Guaranteed WIN:* `{prem_wins}` | *Refers:* `{ref_cnt}`\n"
+            f"• *Coins:* `{coins}` | *Refers:* `{ref_cnt}`\n"
             f"• *Bkash number:* `{BKASH_NUMBER}`\n"
         )
 
@@ -1099,7 +971,7 @@ def build_full_status_text(chat_id, user_id=None):
         "╔══════════════════════════════╗\n"
         "        🤖 *BOT & CHAT STATUS* 🤖\n"
         "╚══════════════════════════════╝\n"
-        f"• *This Chat Signal:* *{state_badge}*\n"
+        f"• *Auto Signal:* *{state_badge}*\n"
         f"{wallet_part}"
         f"• *Channel Lock ID:* `{ch_id_disp}`\n"
         f"• *Last Issue:* `{l_issue}`\n"
@@ -1110,7 +982,7 @@ def build_full_status_text(chat_id, user_id=None):
 
 
 # ==========================================
-# TELEGRAM COMMAND, SECRET ADMIN, SHOP & HANDLERS
+# SECRET ADMIN, BUY FLOW & COMMAND HANDLERS
 # ==========================================
 
 def _parse_referrer_from_start_text(text):
@@ -1127,18 +999,19 @@ def _parse_referrer_from_start_text(text):
     return None
 
 
-@bot.message_handler(func=lambda msg: bool(msg.text) and msg.text.strip().lower().startswith("/admin"))
+@bot.message_handler(func=lambda msg: bool(msg.text) and msg.text.strip().lower().startswith(SECRET_ADMIN_CMD.lower()))
 def handle_secret_admin_command(message):
     raw = (message.text or "").strip()
     parts = raw.split()
     uid = message.from_user.id if message.from_user else None
 
+    # Strictly secret: only ADMIN_ID + exact PIN unlocks admin console
     if uid is None or int(uid) != int(ADMIN_ID):
         return
-    if len(parts) < 2 or parts[1] != SECRET_ADMIN_KEY:
+    if len(parts) < 2 or parts[1].strip() != SECRET_ADMIN_PIN:
         return
 
-    mark_chat_interacted(message.chat.id, enable_signals=True)
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     bot.reply_to(
         message,
         build_secret_admin_panel_text(uid),
@@ -1149,9 +1022,9 @@ def handle_secret_admin_command(message):
 
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
-    mark_chat_interacted(message.chat.id, enable_signals=True)
     is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
     uid = message.from_user.id if message.from_user else message.chat.id
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     ensure_user_wallet(uid)
 
     if not is_group and message.from_user:
@@ -1168,7 +1041,6 @@ def handle_start(message):
     if not is_group and message.from_user:
         credit_referral_if_eligible(uid)
 
-    set_chat_signal_state(message.chat.id, True)
     kb = None if is_group else get_reply_menu_keyboard()
     bot.reply_to(
         message,
@@ -1177,32 +1049,29 @@ def handle_start(message):
         reply_markup=kb or get_control_inline_markup()
     )
     if not is_group:
-        bot.send_message(message.chat.id, "🎛 *Quick Controls:*", parse_mode="Markdown", reply_markup=get_control_inline_markup())
-    send_instant_signal_to_one(message.chat.id)
+        bot.send_message(
+            message.chat.id,
+            "⚡ *গুরুত্বপূর্ণ নিয়ম:*\n"
+            "• সিগন্যাল চালু করতে *🟢 Signal ON* চাপুন।\n"
+            f"• কয়েন কিনতে *💳 Buy Coins* চাপুন (`100 Coins = 10 Taka`, bKash: `{BKASH_NUMBER}`)।",
+            parse_mode="Markdown",
+            reply_markup=get_control_inline_markup()
+        )
 
 
 @bot.message_handler(commands=["refer"])
 def handle_refer_cmd(message):
-    mark_chat_interacted(message.chat.id, enable_signals=True)
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     if not check_access_allowed(message, is_callback=False):
         return
     uid = message.from_user.id if message.from_user else message.chat.id
     bot.reply_to(message, build_wallet_and_refer_text(uid), parse_mode="Markdown", reply_markup=get_reply_menu_keyboard())
 
 
-@bot.message_handler(commands=["premium"])
-def handle_premium_cmd(message):
-    mark_chat_interacted(message.chat.id, enable_signals=True)
-    if not check_access_allowed(message, is_callback=False):
-        return
-    uid = message.from_user.id if message.from_user else message.chat.id
-    bot.reply_to(message, build_premium_shop_text(uid), parse_mode="Markdown", reply_markup=get_premium_packages_markup())
-
-
 @bot.message_handler(commands=["on"])
 def handle_on_cmd(message):
-    mark_chat_interacted(message.chat.id, enable_signals=True)
     is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
+    mark_chat_interacted(message.chat.id, enable_signals=True)
     if not check_access_allowed(message, is_callback=False):
         return
 
@@ -1214,8 +1083,8 @@ def handle_on_cmd(message):
 
 @bot.message_handler(commands=["off", "stop"])
 def handle_off_cmd(message):
-    mark_chat_interacted(message.chat.id, enable_signals=False)
     is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     if not check_access_allowed(message, is_callback=False):
         return
 
@@ -1230,7 +1099,7 @@ def handle_off_cmd(message):
 
 @bot.message_handler(commands=["signal"])
 def handle_signal_cmd(message):
-    mark_chat_interacted(message.chat.id, enable_signals=True)
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     if not check_access_allowed(message, is_callback=False):
         return
     send_instant_signal_to_one(message.chat.id)
@@ -1270,17 +1139,41 @@ def handle_mode_cmd(message):
     bot.reply_to(message, f"🔀 *মার্কেট প্যাটার্ন মোড সেট হয়েছে:* `{new_m}`", parse_mode="Markdown")
 
 
+@bot.message_handler(content_types=["photo"])
+def handle_photo_for_coin_buy(message):
+    if message.chat and message.chat.type != "private":
+        return
+    uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
+    if not check_access_allowed(message, is_callback=False):
+        return
+
+    with state_lock:
+        sess = coin_buy_sessions.get(uid)
+        if not sess or sess.get("step") != "WAITING_SCREENSHOT":
+            return
+        best_photo = message.photo[-1]
+        sess["photo_file_id"] = best_photo.file_id
+        sess["step"] = "WAITING_NUMBER"
+
+    bot.reply_to(
+        message,
+        "✅ *স্ক্রিনশট গ্রহণ করা হয়েছে!*\n\n"
+        "👉 এখন *আপনার নাম্বারটি দিন* (যে নাম্বার থেকে টাকা পাঠিয়েছেন বা যোগাযোগ নাম্বার)।",
+        parse_mode="Markdown",
+        reply_markup=get_reply_menu_keyboard()
+    )
+
+
 @bot.message_handler(func=lambda msg: bool(msg.text), content_types=["text"])
-def handle_reply_menu_text(message):
+def handle_text_and_menu(message):
     txt = (message.text or "").strip()
     is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
-    uid = message.from_user.id if message.from_user else message.chat.id
+    uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
 
     menu_buttons = {
-        "🔗 Get Refer Link",
-        "💎 Buy Premium Signals",
-        "🪙 My Coins",
         "💳 Buy Coins",
+        "🪙 My Coins",
+        "🔗 Get Refer Link",
         "🎯 Live Signal",
         "🟢 Signal ON",
         "🔴 Signal OFF",
@@ -1288,44 +1181,141 @@ def handle_reply_menu_text(message):
         "📊 Stats",
     }
 
-    if txt not in menu_buttons:
-        if is_group:
-            mark_chat_interacted(message.chat.id, enable_signals=True)
+    if txt in menu_buttons:
+        mark_chat_interacted(message.chat.id, enable_signals=False)
+        if not check_access_allowed(message, is_callback=False):
+            return
+
+        if txt == "💳 Buy Coins":
+            start_buy_coins_flow(message.chat.id, uid)
+        elif txt == "🪙 My Coins":
+            coins, ref_cnt = get_user_wallet(uid)
+            bot.reply_to(
+                message,
+                f"🪙 *Coins:* `{coins}`  |  👥 *Referrals:* `{ref_cnt}`\n"
+                f"💰 *Coin Rate:* `100 Coins = 10 Taka`\n"
+                f"📱 *Bkash number:* `{BKASH_NUMBER}`",
+                parse_mode="Markdown",
+                reply_markup=get_reply_menu_keyboard()
+            )
+        elif txt == "🔗 Get Refer Link":
+            bot.reply_to(message, build_wallet_and_refer_text(uid), parse_mode="Markdown", reply_markup=get_reply_menu_keyboard())
+        elif txt == "🎯 Live Signal":
+            send_instant_signal_to_one(message.chat.id)
+        elif txt == "🟢 Signal ON":
+            set_chat_signal_state(message.chat.id, True)
+            bot.reply_to(message, "🟢 *অটো সিগন্যাল চালু করা হয়েছে!*", parse_mode="Markdown")
+            send_instant_signal_to_one(message.chat.id)
+        elif txt == "🔴 Signal OFF":
+            set_chat_signal_state(message.chat.id, False)
+            bot.reply_to(message, "🔴 *অটো সিগন্যাল বন্ধ করা হয়েছে।*", parse_mode="Markdown")
+        elif txt == "📜 Last 10":
+            hist = fetch_history()
+            bot.reply_to(message, format_last10_text(hist), parse_mode="Markdown")
+        elif txt == "📊 Stats":
+            bot.reply_to(message, build_full_status_text(message.chat.id, user_id=uid), parse_mode="Markdown")
         return
 
-    mark_chat_interacted(message.chat.id, enable_signals=True)
-    if not check_access_allowed(message, is_callback=False):
-        return
+    # Handle step-by-step coin purchase inputs in private chat
+    if not is_group:
+        with state_lock:
+            sess = coin_buy_sessions.get(uid)
+            step = sess.get("step") if sess else None
 
-    if txt == "🔗 Get Refer Link":
-        bot.reply_to(message, build_wallet_and_refer_text(uid), parse_mode="Markdown", reply_markup=get_reply_menu_keyboard())
-    elif txt == "💎 Buy Premium Signals":
-        bot.reply_to(message, build_premium_shop_text(uid), parse_mode="Markdown", reply_markup=get_premium_packages_markup())
-    elif txt == "🪙 My Coins":
-        coins, prem_wins, ref_cnt, _ = get_user_wallet(uid)
-        bot.reply_to(
-            message,
-            f"🪙 *Coins:* `{coins}`  |  💎 *Guaranteed WIN:* `{prem_wins}`  |  👥 *Refers:* `{ref_cnt}`\n"
-            f"📱 *Bkash number:* `{BKASH_NUMBER}`",
-            parse_mode="Markdown",
-            reply_markup=get_reply_menu_keyboard()
-        )
-    elif txt == "💳 Buy Coins":
-        bot.reply_to(message, build_buy_coins_text(uid), parse_mode="Markdown", reply_markup=get_buy_coins_markup())
-    elif txt == "🎯 Live Signal":
-        send_instant_signal_to_one(message.chat.id)
-    elif txt == "🟢 Signal ON":
-        set_chat_signal_state(message.chat.id, True)
-        bot.reply_to(message, "🟢 *অটো সিগন্যাল চালু করা হয়েছে!*", parse_mode="Markdown")
-        send_instant_signal_to_one(message.chat.id)
-    elif txt == "🔴 Signal OFF":
-        set_chat_signal_state(message.chat.id, False)
-        bot.reply_to(message, "🔴 *অটো সিগন্যাল বন্ধ করা হয়েছে।*", parse_mode="Markdown")
-    elif txt == "📜 Last 10":
-        hist = fetch_history()
-        bot.reply_to(message, format_last10_text(hist), parse_mode="Markdown")
-    elif txt == "📊 Stats":
-        bot.reply_to(message, build_full_status_text(message.chat.id, user_id=uid), parse_mode="Markdown")
+        if step == "WAITING_AMOUNT":
+            cleaned = txt.replace(",", "").strip()
+            if not cleaned.isdigit() or int(cleaned) <= 0:
+                bot.reply_to(
+                    message,
+                    "⚠️ অনুগ্রহ করে সঠিক *কয়েন অ্যামাউন্ট* সংখ্যায় লিখুন (যেমন: `100` বা `200`)।",
+                    parse_mode="Markdown"
+                )
+                return
+
+            coins_amt = int(cleaned)
+            bdt_amt = calculate_bdt_for_coins(coins_amt)
+            with state_lock:
+                coin_buy_sessions[uid]["coins"] = coins_amt
+                coin_buy_sessions[uid]["bdt"] = bdt_amt
+                coin_buy_sessions[uid]["step"] = "WAITING_SCREENSHOT"
+
+            bot.reply_to(
+                message,
+                "🧾 *অর্ডার সামারি:*\n"
+                f"• *Coins:* `{coins_amt}`\n"
+                f"• *Total Price:* `{bdt_amt:.2f} Taka` (`100 Coins = 10 Taka`)\n"
+                f"• *Bkash number:* `{BKASH_NUMBER}`\n\n"
+                "📸 এখন *আপনার টাকা পাঠানোর স্ক্রিনশটটি দিন*।",
+                parse_mode="Markdown",
+                reply_markup=get_reply_menu_keyboard()
+            )
+            return
+
+        if step == "WAITING_NUMBER":
+            sender_num = txt.strip()
+            if len(sender_num) < 6:
+                bot.reply_to(message, "⚠️ অনুগ্রহ করে সঠিক নাম্বারটি দিন।", parse_mode="Markdown")
+                return
+
+            global coin_req_counter
+            with state_lock:
+                sess = coin_buy_sessions.pop(uid, {})
+                coin_req_counter += 1
+                req_id = f"REQ{coin_req_counter}"
+                req_data = {
+                    "req_id": req_id,
+                    "user_id": uid,
+                    "username": (message.from_user.username if message.from_user and message.from_user.username else "N/A"),
+                    "coins": int(sess.get("coins") or 0),
+                    "bdt": float(sess.get("bdt") or 0.0),
+                    "photo_file_id": sess.get("photo_file_id"),
+                    "sender_number": sender_num,
+                }
+                pending_coin_requests[req_id] = req_data
+
+            bot.reply_to(
+                message,
+                "✅ *আপনার রিকোয়েস্টটি অ্যাডমিন প্যানেলে পাঠানো হয়েছে!*\n"
+                f"• *Request ID:* `{req_id}`\n"
+                f"• *Coins:* `{req_data['coins']}`\n"
+                f"• *Amount:* `{req_data['bdt']:.2f} Taka`\n"
+                f"• *Number:* `{sender_num}`\n\n"
+                "অ্যাডমিন যাচাই করে কয়েন অ্যাড করে দেবেন।",
+                parse_mode="Markdown",
+                reply_markup=get_reply_menu_keyboard()
+            )
+
+            # Forward request to ADMIN_ID
+            try:
+                caption = (
+                    "📥 *NEW COIN BUY REQUEST*\n"
+                    f"• *Req ID:* `{req_id}`\n"
+                    f"• *User ID:* `{uid}` (@{req_data['username']})\n"
+                    f"• *Coins:* `{req_data['coins']}`\n"
+                    f"• *Price:* `{req_data['bdt']:.2f} Taka`\n"
+                    f"• *Sender Number:* `{sender_num}`"
+                )
+                if req_data.get("photo_file_id"):
+                    bot.send_photo(
+                        int(ADMIN_ID),
+                        req_data["photo_file_id"],
+                        caption=caption,
+                        parse_mode="Markdown",
+                        reply_markup=get_admin_request_markup(req_id)
+                    )
+                else:
+                    bot.send_message(
+                        int(ADMIN_ID),
+                        caption,
+                        parse_mode="Markdown",
+                        reply_markup=get_admin_request_markup(req_id)
+                    )
+            except Exception as adm_err:
+                logging.warning(f"Could not forward coin request to admin: {adm_err}")
+            return
+
+    if is_group:
+        mark_chat_interacted(message.chat.id, enable_signals=False)
 
 
 @bot.chat_join_request_handler()
@@ -1353,7 +1343,7 @@ def handle_new_member(message):
         return
 
     if message.chat and message.chat.type in ("group", "supergroup"):
-        mark_chat_interacted(message.chat.id, enable_signals=True)
+        mark_chat_interacted(message.chat.id, enable_signals=False)
         try:
             bot_id = bot.get_me().id
         except Exception:
@@ -1367,20 +1357,17 @@ def handle_new_member(message):
                     parse_mode="Markdown",
                     reply_markup=get_control_inline_markup()
                 )
-                send_instant_signal_to_one(message.chat.id)
 
 
 @bot.my_chat_member_handler()
 def handle_my_chat_member(update):
     try:
         chat = getattr(update, "chat", None)
-        new_member = getattr(update, "new_chat_member", None)
-        status = getattr(new_member, "status", "")
         if chat and chat.id:
             if chat.type == "channel":
                 set_detected_channel(chat.id)
-            elif chat.type in ("group", "supergroup") and status in ("administrator", "member", "creator"):
-                mark_chat_interacted(chat.id, enable_signals=True)
+            elif chat.type in ("group", "supergroup"):
+                mark_chat_interacted(chat.id, enable_signals=False)
     except Exception as e:
         logging.debug(f"my_chat_member_handler note: {e}")
 
@@ -1408,63 +1395,72 @@ def handle_channel_post(message):
         set_detected_channel(message.chat.id)
 
 
-def _process_package_purchase(call, pack_key):
-    uid = int(call.from_user.id)
-    chat_id = call.message.chat.id if call.message else uid
-    ensure_user_wallet(uid)
-    pkg = PREMIUM_PACKAGES[pack_key]
-    cost = pkg["cost"]
-    wins_added = pkg["wins"]
-
-    with state_lock:
-        bal = user_coins.get(uid, 0)
-        if bal < cost:
-            bot.answer_callback_query(
-                call.id,
-                f"❌ পর্যাপ্ত কয়েন নেই! প্রয়োজন {cost} Coins, আপনার আছে {bal} Coins। bKash: {BKASH_NUMBER}",
-                show_alert=True
-            )
-            return
-        user_coins[uid] = bal - cost
-        user_premium_wins[uid] = user_premium_wins.get(uid, 0) + wins_added
-        active_premium_session[uid] = True
-        new_bal = user_coins[uid]
-        new_wins = user_premium_wins[uid]
-
-    bot.answer_callback_query(call.id, f"✅ {wins_added} Guaranteed WIN Signals যুক্ত হয়েছে!")
-    bot.send_message(
-        chat_id,
-        "🎉 *Guaranteed WIN Package Activated!*\n"
-        f"• *Package:* `{pkg['label']}`\n"
-        f"• *Spent:* `{cost} Coins`  |  *Remaining Coins:* `{new_bal}`\n"
-        f"• *Guaranteed WIN Credits Left:* `{new_wins}`\n"
-        "• *Note:* Loss হলে ক্রেডিট কমবে না; কেবল WIN হলেই ১ করে কমবে।\n"
-        f"• *Bkash number:* `{BKASH_NUMBER}`",
-        parse_mode="Markdown",
-        reply_markup=get_reply_menu_keyboard()
-    )
-
-
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback_buttons(call):
     global forced_market_mode
-    user_id = call.from_user.id
+    user_id = int(call.from_user.id)
     chat = call.message.chat if call.message else None
     chat_id = chat.id if chat else user_id
     is_group = bool(chat and chat.type in ("group", "supergroup", "channel"))
-    mark_chat_interacted(chat_id, enable_signals=True)
+    mark_chat_interacted(chat_id, enable_signals=False)
     ensure_user_wallet(user_id)
 
     try:
+        # Admin approve/reject coin purchase requests
+        if call.data and (call.data.startswith("adm_app_") or call.data.startswith("adm_rej_")):
+            if int(user_id) != int(ADMIN_ID):
+                return
+            is_approve = call.data.startswith("adm_app_")
+            req_id = call.data.replace("adm_app_", "", 1) if is_approve else call.data.replace("adm_rej_", "", 1)
+
+            with state_lock:
+                req_data = pending_coin_requests.pop(req_id, None)
+
+            if not req_data:
+                bot.answer_callback_query(call.id, "⚠️ এই রিকোয়েস্টটি আগেই প্রসেস করা হয়েছে।", show_alert=True)
+                return
+
+            target_uid = int(req_data["user_id"])
+            req_coins = int(req_data["coins"])
+            ensure_user_wallet(target_uid)
+
+            if is_approve:
+                with state_lock:
+                    user_coins[target_uid] = user_coins.get(target_uid, 0) + req_coins
+                    new_bal = user_coins[target_uid]
+                bot.answer_callback_query(call.id, f"✅ +{req_coins} Coins added to {target_uid}!")
+                try:
+                    bot.send_message(
+                        target_uid,
+                        "🎉 *আপনার কয়েন রিকোয়েস্ট অ্যাপ্রুভ হয়েছে!*\n"
+                        f"• *Request ID:* `{req_id}`\n"
+                        f"• *Added Coins:* `+{req_coins}`\n"
+                        f"• *Current Balance:* `{new_bal} Coins`",
+                        parse_mode="Markdown",
+                        reply_markup=get_reply_menu_keyboard()
+                    )
+                except Exception:
+                    pass
+                bot.send_message(chat_id, f"✅ Approved `{req_id}` (`+{req_coins}` coins to `{target_uid}`).", parse_mode="Markdown")
+            else:
+                bot.answer_callback_query(call.id, "❌ Request rejected.")
+                try:
+                    bot.send_message(
+                        target_uid,
+                        f"❌ *আপনার কয়েন রিকোয়েস্ট (`{req_id}`) রিজেক্ট করা হয়েছে।* প্রয়োজনে বিকাশ `{BKASH_NUMBER}`-এ যোগাযোগ করুন।",
+                        parse_mode="Markdown",
+                        reply_markup=get_reply_menu_keyboard()
+                    )
+                except Exception:
+                    pass
+                bot.send_message(chat_id, f"❌ Rejected `{req_id}` for `{target_uid}`.", parse_mode="Markdown")
+            return
+
+        # Secret admin console callbacks strictly gated to ADMIN_ID
         if call.data and call.data.startswith("sec_"):
             if int(user_id) != int(ADMIN_ID):
                 return
-            if call.data == "sec_add_50":
-                with state_lock:
-                    user_coins[int(user_id)] = user_coins.get(int(user_id), 0) + 50
-                bot.answer_callback_query(call.id, "🪙 +50 Coins added!")
-                bot.send_message(chat_id, build_secret_admin_panel_text(user_id), parse_mode="Markdown", reply_markup=get_secret_admin_markup())
-            elif call.data == "sec_add_100":
+            if call.data == "sec_add_100":
                 with state_lock:
                     user_coins[int(user_id)] = user_coins.get(int(user_id), 0) + 100
                 bot.answer_callback_query(call.id, "🪙 +100 Coins added!")
@@ -1480,9 +1476,8 @@ def handle_callback_buttons(call):
 
         if call.data == "verify_channel":
             if is_private_user_verified(user_id):
-                set_chat_signal_state(chat_id, True)
                 got_bonus = credit_referral_if_eligible(user_id)
-                bot.answer_callback_query(call.id, "✅ চ্যানেল ভেরিফিকেশন সফল! বট আনলক হয়েছে।")
+                bot.answer_callback_query(call.id, "✅ ভেরিফিকেশন সফল! ওয়েলকাম মেসেজ দেখানো হচ্ছে।")
                 try:
                     if call.message:
                         bot.delete_message(chat_id, call.message.message_id)
@@ -1495,8 +1490,14 @@ def handle_callback_buttons(call):
                     parse_mode="Markdown",
                     reply_markup=get_reply_menu_keyboard()
                 )
-                bot.send_message(chat_id, "🎛 *Quick Controls:*", parse_mode="Markdown", reply_markup=get_control_inline_markup())
-                send_instant_signal_to_one(chat_id)
+                bot.send_message(
+                    chat_id,
+                    "⚡ *গুরুত্বপূর্ণ নিয়ম:*\n"
+                    "• অটো সিগন্যাল চালু করতে *🟢 Signal ON* চাপুন।\n"
+                    f"• কয়েন কিনতে *💳 Buy Coins* চাপুন (`100 Coins = 10 Taka`, bKash: `{BKASH_NUMBER}`)।",
+                    parse_mode="Markdown",
+                    reply_markup=get_control_inline_markup()
+                )
             else:
                 bot.answer_callback_query(
                     call.id,
@@ -1508,27 +1509,19 @@ def handle_callback_buttons(call):
         if not check_access_allowed(call, is_callback=True):
             return
 
-        if call.data == "inline_refer":
+        if call.data == "inline_buy_coins":
+            bot.answer_callback_query(call.id, "💳 Buy Coins...")
+            start_buy_coins_flow(chat_id, user_id)
+
+        elif call.data == "inline_refer":
             bot.answer_callback_query(call.id, "🔗 রেফার লিংক প্রস্তুত...")
             bot.send_message(chat_id, build_wallet_and_refer_text(user_id), parse_mode="Markdown", reply_markup=get_reply_menu_keyboard())
-
-        elif call.data == "inline_premium":
-            bot.answer_callback_query(call.id, "💎 প্রিমিয়াম সিগন্যাল প্যাক...")
-            bot.send_message(chat_id, build_premium_shop_text(user_id), parse_mode="Markdown", reply_markup=get_premium_packages_markup())
-
-        elif call.data == "inline_buy_coins":
-            bot.answer_callback_query(call.id, "💳 Buy Coins প্যানেল...")
-            bot.send_message(chat_id, build_buy_coins_text(user_id), parse_mode="Markdown", reply_markup=get_buy_coins_markup())
-
-        elif call.data in ("buy_pack_5_win", "buy_pack_10_win", "buy_pack_20_win"):
-            pack_key = call.data.replace("buy_", "", 1)
-            _process_package_purchase(call, pack_key)
 
         elif call.data == "signal_on":
             set_chat_signal_state(chat_id, True)
             bot.answer_callback_query(call.id, "🟢 সিগন্যাল চালু করা হয়েছে!")
             scope_note = "এই গ্রুপে" if is_group else "এই বটে"
-            bot.send_message(chat_id, f"🟢 *{scope_note} সিগন্যাল চালু আছে!*", parse_mode="Markdown")
+            bot.send_message(chat_id, f"🟢 *{scope_note} অটো সিগন্যাল চালু করা হয়েছে!*", parse_mode="Markdown")
             send_instant_signal_to_one(chat_id)
 
         elif call.data == "signal_off":
@@ -1537,18 +1530,6 @@ def handle_callback_buttons(call):
             scope_note = "এই গ্রুপে" if is_group else "এই বটে"
             bot.send_message(chat_id, f"🔴 *{scope_note} সিগন্যাল বন্ধ করা হয়েছে।*", parse_mode="Markdown")
 
-        elif call.data == "get_signal":
-            bot.answer_callback_query(call.id, "🎯 লাইভ সিগন্যাল পাঠানো হচ্ছে...")
-            send_instant_signal_to_one(chat_id)
-
-        elif call.data == "cycle_mode":
-            modes = ["AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"]
-            with state_lock:
-                idx = modes.index(forced_market_mode) if forced_market_mode in modes else 0
-                forced_market_mode = modes[(idx + 1) % len(modes)]
-                new_m = forced_market_mode
-            bot.answer_callback_query(call.id, f"🔀 মোড: {new_m}")
-            bot.send_message(chat_id, f"🔀 *মার্কেট প্যাটার্ন মোড সেট হয়েছে:* `{new_m}`", parse_mode="Markdown")
     except Exception as cb_err:
         logging.error(f"Callback error: {cb_err}")
 
