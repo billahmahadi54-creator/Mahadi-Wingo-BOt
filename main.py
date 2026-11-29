@@ -9,16 +9,16 @@ from telebot import types
 from telebot.apihelper import ApiTelegramException
 
 # ==========================================
-# CONFIGURATION (PRIVATE CHANNEL SET)
+# CONFIGURATION
 # ==========================================
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
 
-# Private channel invite link & numeric channel ID (-100xxxxxxxxxx)
+# Private channel invite link & ID (required for private bot users ONLY; never for groups)
 FORCE_CHANNEL_URL = "https://t.me/+KiTyaxnZGzs5NTNl"
 FORCE_CHANNEL_ID = ""  # Auto-detected when bot is Admin in channel, or put "-100..." here
-ENABLE_CHANNEL_LOCK = True
+ENABLE_PRIVATE_CHANNEL_LOCK = True
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
 CHECK_INTERVAL = 3
@@ -47,12 +47,13 @@ cleanup_webhook_safely()
 
 try:
     bot.set_my_commands([
-        types.BotCommand("start", "Start bot & verify private channel"),
+        types.BotCommand("start", "Start bot & verify channel (private)"),
+        types.BotCommand("on", "Turn ON auto signals in this chat/group"),
+        types.BotCommand("off", "Turn OFF auto signals in this chat/group"),
         types.BotCommand("signal", "Get live WinGo 30S signal now"),
-        types.BotCommand("status", "View stats, streaks & win rate"),
+        types.BotCommand("last10", "Show last 10 results & market strip"),
+        types.BotCommand("stats", "Show total signals, win/loss & streaks"),
         types.BotCommand("mode", "Switch ZigZag / Trend / Flow / Markov"),
-        types.BotCommand("reset_stats", "Reset win/loss & streak stats"),
-        types.BotCommand("stop", "Pause unlimited auto signals"),
     ])
     logging.info("Bot slash commands registered.")
 except Exception as cmd_err:
@@ -102,10 +103,10 @@ def start_self_keepalive():
 state_lock = threading.Lock()
 last_processed_issue = None
 last_history_count = 0
+last_history_cache = []
 pending_prediction = None
 pending_confidence = 78
 target_issue = None
-signals_enabled = True
 
 detected_channel_id = str(FORCE_CHANNEL_ID).strip() if FORCE_CHANNEL_ID else ""
 
@@ -123,21 +124,22 @@ current_loss_streak = 0
 highest_win_streak = 0
 highest_loss_streak = 0
 
-# Verified users & active chats
-verified_users = set()
+# Verified private user IDs (who completed channel join + verify)
+verified_private_users = set()
 if ADMIN_ID:
-    verified_users.add(int(ADMIN_ID))
+    verified_private_users.add(int(ADMIN_ID))
 
-active_chats = set()
-verified_chats = set()
-if str(ADMIN_ID).strip():
-    active_chats.add(str(ADMIN_ID).strip())
+# Per-chat signal ON/OFF state: {chat_id_str: bool}
+# Group chat is enabled by default with NO channel lock required
+chat_signal_enabled = {}
 if GROUP_ID and str(GROUP_ID).strip():
-    active_chats.add(str(GROUP_ID).strip())
+    chat_signal_enabled[str(GROUP_ID).strip()] = True
+if ADMIN_ID:
+    chat_signal_enabled[str(ADMIN_ID).strip()] = True
 
 
 # ==========================================
-# PRIVATE CHANNEL LOCK & VERIFICATION HELPERS
+# PRIVATE CHANNEL LOCK (ONLY FOR PRIVATE USERS)
 # ==========================================
 
 def set_detected_channel(cid):
@@ -160,31 +162,34 @@ def get_effective_channel_id():
     return cfg if cfg else None
 
 
-def check_user_in_channel(user_id):
-    if int(user_id) == int(ADMIN_ID):
+def is_private_user_verified(user_id):
+    uid = int(user_id)
+    if uid == int(ADMIN_ID):
         return True
-    if not ENABLE_CHANNEL_LOCK:
+    if not ENABLE_PRIVATE_CHANNEL_LOCK:
         return True
 
     ch_id = get_effective_channel_id()
     if not ch_id:
-        # Channel ID not yet discovered; require channel admin/ID setup before unlocking non-admin users
+        # Channel ID not yet detected; keep locked for non-admins until bot is Admin in channel
         return False
 
     try:
-        member = bot.get_chat_member(ch_id, int(user_id))
+        member = bot.get_chat_member(ch_id, uid)
         status = getattr(member, "status", "")
         if status in ("creator", "administrator", "member"):
             with state_lock:
-                verified_users.add(int(user_id))
+                verified_private_users.add(uid)
             return True
         if status == "restricted" and getattr(member, "is_member", False):
             with state_lock:
-                verified_users.add(int(user_id))
+                verified_private_users.add(uid)
             return True
+        with state_lock:
+            verified_private_users.discard(uid)
         return False
     except ApiTelegramException as e:
-        logging.warning(f"Channel membership check error for user {user_id} on {ch_id}: {e}")
+        logging.warning(f"Channel check error for user {uid} on {ch_id}: {e}")
         return False
     except Exception as e:
         logging.warning(f"Unexpected channel check error: {e}")
@@ -195,8 +200,8 @@ def get_lock_markup():
     markup = types.InlineKeyboardMarkup(row_width=1)
     ch_url = FORCE_CHANNEL_URL if FORCE_CHANNEL_URL else "https://t.me/+KiTyaxnZGzs5NTNl"
     markup.add(
-        types.InlineKeyboardButton("✨ প্রাইভেট চ্যানেল জয়েন করুন ✨", url=ch_url),
-        types.InlineKeyboardButton("🔓 ভেরিফাই করুন", callback_data="verify_channel"),
+        types.InlineKeyboardButton("📢 প্রাইভেট চ্যানেল জয়েন করুন", url=ch_url),
+        types.InlineKeyboardButton("✅ ভেরিফাই করুন", callback_data="verify_channel"),
     )
     return markup
 
@@ -204,10 +209,10 @@ def get_lock_markup():
 def send_lock_prompt(chat_id, reply_to_msg=None):
     text = (
         "╔══════════════════════════════╗\n"
-        "       🔒 *বট লকড — ACCESS LOCKED* 🔒\n"
+        "       🔒 *বট লকড — CHANNEL LOCK* 🔒\n"
         "╚══════════════════════════════╝\n\n"
         "নিচের *প্রাইভেট চ্যানেলটি জয়েন করে ভেরিফাই ক্লিক করো*।\n"
-        "চ্যানেলে যুক্ত হওয়ার পর নিচের *🔓 ভেরিফাই করুন* বাটনে চাপলেই বট আনলক হয়ে যাবে!\n\n"
+        "ভেরিফাই না করা পর্যন্ত প্রাইভেট বটে কোনো সিগন্যাল যাবে না!\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "⚡ *মাহাদি এনএক্স ডিআরকে প্রিমিয়াম সিস্টেম*"
     )
@@ -217,77 +222,87 @@ def send_lock_prompt(chat_id, reply_to_msg=None):
         bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=get_lock_markup())
 
 
-def ensure_user_unlocked(message_or_call, is_callback=False):
-    if not ENABLE_CHANNEL_LOCK:
-        return True
-
+def check_access_allowed(message_or_call, is_callback=False):
+    """
+    Groups/supergroups/channels: ALWAYS allowed without channel lock.
+    Private chats: Requires channel join + verification when ENABLE_PRIVATE_CHANNEL_LOCK is True.
+    """
     if is_callback:
+        chat = message_or_call.message.chat if message_or_call.message else None
         user_id = message_or_call.from_user.id
-        chat_id = message_or_call.message.chat.id if message_or_call.message else user_id
-        if message_or_call.message and message_or_call.message.chat.type in ("group", "supergroup", "channel"):
+        chat_id = chat.id if chat else user_id
+        if chat and chat.type in ("group", "supergroup", "channel"):
             return True
-        if check_user_in_channel(user_id):
+        if is_private_user_verified(user_id):
             return True
         bot.answer_callback_query(
             message_or_call.id,
-            "🔒 বট লকড! আগে চ্যানেল জয়েন করে ভেরিফাই করুন।",
+            "🔒 আগে চ্যানেল জয়েন করে ভেরিফাই করুন!",
             show_alert=True
         )
         send_lock_prompt(chat_id)
         return False
     else:
         msg = message_or_call
-        user_id = msg.from_user.id if msg.from_user else msg.chat.id
-        if msg.chat.type in ("group", "supergroup", "channel"):
+        if msg.chat and msg.chat.type in ("group", "supergroup", "channel"):
             return True
-        if check_user_in_channel(user_id):
+        user_id = msg.from_user.id if msg.from_user else msg.chat.id
+        if is_private_user_verified(user_id):
             return True
         send_lock_prompt(msg.chat.id, reply_to_msg=msg)
         return False
 
 
 # ==========================================
-# STYLIZED UI, NOTIFICATIONS & STATS HELPERS
+# CHAT SIGNAL TOGGLES, UI & STATS HELPERS
 # ==========================================
 
-def register_chat(chat_id):
-    if chat_id is not None:
-        cid = str(chat_id).strip()
-        if cid:
-            with state_lock:
-                active_chats.add(cid)
-                verified_chats.add(cid)
+def set_chat_signal_state(chat_id, enabled):
+    cid = str(chat_id).strip()
+    if cid:
+        with state_lock:
+            chat_signal_enabled[cid] = bool(enabled)
+
+
+def is_chat_signal_enabled(chat_id):
+    cid = str(chat_id).strip()
+    with state_lock:
+        return bool(chat_signal_enabled.get(cid, False))
 
 
 def get_control_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
-        types.InlineKeyboardButton("▶️ Start Auto", callback_data="start_signal"),
-        types.InlineKeyboardButton("⏸ Stop Auto", callback_data="stop_signal"),
+        types.InlineKeyboardButton("🟢 Signal ON", callback_data="signal_on"),
+        types.InlineKeyboardButton("🔴 Signal OFF", callback_data="signal_off"),
         types.InlineKeyboardButton("🎯 Live Signal", callback_data="get_signal"),
+        types.InlineKeyboardButton("📜 Last 10", callback_data="show_last10"),
         types.InlineKeyboardButton("📊 Stats & Streak", callback_data="check_status"),
         types.InlineKeyboardButton("🔀 Switch Mode", callback_data="cycle_mode"),
-        types.InlineKeyboardButton("♻️ Reset Stats", callback_data="reset_stats"),
     )
     return markup
 
 
-def get_welcome_message():
+def get_welcome_message(is_group=False):
+    scope_txt = (
+        "👥 *Group Mode:* চ্যানেল লক ছাড়াই সরাসরি সিগন্যাল ও রেজাল্ট চালু আছে!"
+        if is_group
+        else "🔐 *Private Mode:* চ্যানেল ভেরিফিকেশন সম্পন্ন ও আনলক হয়েছে!"
+    )
     return (
         "╔══════════════════════════════╗\n"
         "     ✨ *MAHADI NX DRK PREMIUM BOT* ✨\n"
         "╚══════════════════════════════╝\n\n"
         "স্বাগতম মাহাদি ভাইয়ের প্রিমিয়াম বটে! এই বটে পেয়ে যাচ্ছেন সম্পূর্ণ ফ্রি সিগন্যাল। "
         "আমি হচ্ছি মাহাদি ভাইয়ের ছোট ভাই *মাহাদি এনএক্স ডিআরকে বট*।\n\n"
-        "🔔 *Welcome Notification:* আপনার ভেরিফিকেশন সম্পন্ন ও আনলক হয়েছে!\n"
-        "🔄 *24/7 Unlimited Signals:* একটানা সক্রিয় (আপনি Stop না করা পর্যন্ত)\n"
-        "🧠 *Multi-Market Engine:* `ZigZag` • `Trend` • `Flow` • `Markov`\n"
+        f"{scope_txt}\n"
+        "🧠 *4-Market Engine:* `ZigZag` • `Trend` • `Flow` • `Markov`\n"
         "🏆 *Separate Result Alerts:* প্রতি রেজাল্টে আলাদা WIN/LOSS মেসেজ\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "• `/signal` — তাৎক্ষণিক লাইভ সিগন্যাল\n"
-        "• `/status` — টোটাল সিগন্যাল, উইন/লস ও স্ট্রিক\n"
-        "• `/mode` — মার্কেট মোড পরিবর্তন\n"
-        "• `/stop` — অটো সিগন্যাল বিরতি"
+        "• `/on` — সিগন্যাল চালু   |   `/off` — সিগন্যাল বন্ধ\n"
+        "• `/signal` — সাথে সাথে সিগন্যাল\n"
+        "• `/last10` — শেষ ১০ রেজাল্ট   |   `/stats` — স্ট্যাটস\n"
+        "• `/mode` — মার্কেট মোড পরিবর্তন"
     )
 
 
@@ -320,6 +335,28 @@ def format_stats_block():
     )
 
 
+def format_last10_text(history):
+    if not history:
+        return "⚠️ এখনো হিস্ট্রি ডেটা পাওয়া যায়নি।"
+    tail = history[-10:]
+    strip = " ".join(["🔴B" if n >= 5 else "🟢S" for _, n in tail])
+    big_cnt = sum(1 for _, n in tail if n >= 5)
+    small_cnt = len(tail) - big_cnt
+    lines = [
+        "╔══════════════════════════════╗",
+        "        📜 *LAST 10 PERIODS & FLOW* 📜",
+        "╚══════════════════════════════╝",
+        f"*Trend Strip:* `{strip}`",
+        f"*Summary:* 🔴 BIG `{big_cnt}`  |  🟢 SMALL `{small_cnt}`",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for issue, num in reversed(tail):
+        side = "BIG 🔴" if num >= 5 else "SMALL 🟢"
+        p_disp = issue[-5:] if len(issue) >= 5 else issue
+        lines.append(f"• `{p_disp}` → *{num}* (`{side}`)")
+    return "\n".join(lines)
+
+
 def record_outcome(is_win):
     global total_wins, total_losses, current_win_streak, current_loss_streak
     global highest_win_streak, highest_loss_streak
@@ -339,33 +376,12 @@ def record_outcome(is_win):
                 highest_loss_streak = current_loss_streak
 
 
-def reset_all_stats():
-    global total_signals, total_wins, total_losses
-    global current_win_streak, current_loss_streak, highest_win_streak, highest_loss_streak
-    with state_lock:
-        total_signals = 0
-        total_wins = 0
-        total_losses = 0
-        current_win_streak = 0
-        current_loss_streak = 0
-        highest_win_streak = 0
-        highest_loss_streak = 0
-
-
-def notify_admin_event(event_text):
-    if not ADMIN_ID:
-        return
-    try:
-        bot.send_message(str(ADMIN_ID), f"🔔 *System Alert*\n{event_text}", parse_mode="Markdown")
-    except Exception:
-        pass
-
-
 # ==========================================
 # API & 4-MARKET PATTERN ENGINE
 # ==========================================
 
 def fetch_history():
+    global last_history_cache
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "application/json"
@@ -389,11 +405,15 @@ def fetch_history():
                     number = int(item.get("number") if item.get("number") is not None else item.get("result", 0))
                     if issue_number:
                         history.append((issue_number, number))
+                if history:
+                    with state_lock:
+                        last_history_cache = list(history)
                 return history
     except Exception as e:
         logging.error(f"API Fetch Error: {e}")
 
-    return []
+    with state_lock:
+        return list(last_history_cache)
 
 
 def determine_big_small(number):
@@ -469,7 +489,6 @@ MARKET_DETECTORS = {
 
 
 def analyze_patterns(history):
-    """Returns (prediction, confidence_percent, market_tag)."""
     global active_market_mode, last_market_tag, pending_confidence
 
     if not history:
@@ -516,7 +535,6 @@ def analyze_patterns(history):
             active_market_mode = preferred
             last_market_tag = market_tag
             pending_confidence = conf
-        logging.info(f"Forced Mode -> {preferred} ({market_tag}) | Conf: {conf}% | Pred: {p}")
         return p, conf, market_tag
 
     lookback_start = max(3, n - 40)
@@ -642,69 +660,85 @@ def build_separate_result_text(issue_str, number, actual_result, status, pred_te
     )
 
 
-def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, quiet_unverified=False):
+def get_eligible_signal_chats():
+    """
+    Returns list of chat IDs eligible for automatic signals:
+    - Any group/supergroup where signals are ON (no channel lock)
+    - Any private user who is verified via channel lock AND has signals ON
+    """
+    with state_lock:
+        enabled_map = dict(chat_signal_enabled)
+        verified_users_copy = set(verified_private_users)
+
+    eligible = []
+    for cid, is_on in enabled_map.items():
+        if not is_on:
+            continue
+        # Negative IDs (-100... or -...) are groups/channels -> never locked by private channel gate
+        if cid.startswith("-"):
+            eligible.append(cid)
+        else:
+            try:
+                uid = int(cid)
+            except ValueError:
+                continue
+            if uid in verified_users_copy:
+                eligible.append(cid)
+    return eligible
+
+
+def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag):
     cid = str(chat_id).strip()
     message = build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag)
     try:
         bot.send_message(cid, message, parse_mode="Markdown")
-        with state_lock:
-            verified_chats.add(cid)
         logging.info(
             f"SIGNAL SENT -> Chat: {cid} | Signal #{sig_num} | "
-            f"Period: {format_period_display(target_issue_str)} | Prediction: {prediction} ({conf_pct}%)"
+            f"Period: {format_period_display(target_issue_str)} | Prediction: {prediction}"
         )
         return True
     except ApiTelegramException as e:
-        err_text = str(e)
-        if "chat not found" in err_text.lower() and quiet_unverified:
-            logging.debug(f"Chat {cid} not yet interacted with bot; waiting for user/group interaction.")
-        else:
-            logging.warning(f"Could not send signal to Chat {cid}: {e}")
+        logging.warning(f"Could not send signal to Chat {cid}: {e}")
         return False
 
 
 def broadcast_signal(target_issue_str, prediction, conf_pct, m_tag):
     global total_signals
+    eligible_chats = get_eligible_signal_chats()
+    if not eligible_chats:
+        return
 
     with state_lock:
         total_signals += 1
         sig_num = total_signals
-        chats_snapshot = list(active_chats)
-        verified_snapshot = set(verified_chats)
 
-    for cid in chats_snapshot:
-        quiet = (cid not in verified_snapshot)
-        send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag, quiet_unverified=quiet)
+    for cid in eligible_chats:
+        if is_chat_signal_enabled(cid):
+            send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag)
 
 
 def broadcast_separate_result(issue_str, number, actual_result, status, pred_text, sig_num):
-    """Sends a dedicated separate WIN/LOSS message to all active chats."""
-    with state_lock:
-        chats_snapshot = list(active_chats)
-        verified_snapshot = set(verified_chats)
+    eligible_chats = get_eligible_signal_chats()
+    if not eligible_chats:
+        return
 
     result_msg = build_separate_result_text(issue_str, number, actual_result, status, pred_text, sig_num)
 
-    for cid in chats_snapshot:
+    for cid in eligible_chats:
+        if not is_chat_signal_enabled(cid):
+            continue
         try:
             bot.send_message(cid, result_msg, parse_mode="Markdown")
-            with state_lock:
-                verified_chats.add(cid)
             logging.info(
                 f"SEPARATE RESULT SENT -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
                 f"Result: {number} ({actual_result}) | Status: {status}"
             )
         except ApiTelegramException as e:
-            if "chat not found" in str(e).lower() and cid not in verified_snapshot:
-                logging.debug(f"Result skipped for unverified chat {cid} until interacted.")
-            else:
-                logging.warning(f"Could not send separate result to Chat {cid}: {e}")
+            logging.warning(f"Could not send separate result to Chat {cid}: {e}")
 
 
-def send_instant_snapshot(chat_id):
+def send_instant_signal_to_one(chat_id):
     cid = str(chat_id).strip()
-    register_chat(cid)
-
     history = fetch_history()
     if not history:
         bot.send_message(cid, "⚠️ API থেকে এখন ডেটা পাওয়া যাচ্ছে না, একটু পর আবার চেষ্টা করুন।")
@@ -717,33 +751,33 @@ def send_instant_snapshot(chat_id):
     with state_lock:
         cur_sig_num = total_signals if total_signals > 0 else 1
 
-    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, conf_pct, m_tag, quiet_unverified=False)
+    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, conf_pct, m_tag)
     if not ok:
         bot.send_message(
             cid,
-            "⚠️ এই চ্যাট/গ্রুপে সিগন্যাল পাঠাতে সমস্যা হচ্ছে। বটকে গ্রুপে অ্যাড করে Send Message পারমিশন দিন।"
+            "⚠️ এই চ্যাট/গ্রুপে মেসেজ পাঠাতে সমস্যা হচ্ছে। বটকে গ্রুপে অ্যাড করে Send Message পারমিশন দিন।"
         )
 
 
-def build_full_status_text():
+def build_full_status_text(chat_id):
+    cid = str(chat_id).strip()
     with state_lock:
-        active_flag = "ON (24/7 Unlimited)" if signals_enabled else "OFF"
+        chat_on = bool(chat_signal_enabled.get(cid, False))
         l_issue = last_processed_issue or "N/A"
         t_issue = target_issue or "N/A"
         h_count = last_history_count
-        v_list = ", ".join(sorted(verified_chats)) if verified_chats else "None yet"
         ch_id_disp = detected_channel_id or "Not detected yet (Add bot as Admin in channel)"
 
+    state_badge = "🟢 ON" if chat_on else "🔴 OFF"
     return (
         "╔══════════════════════════════╗\n"
-        "        🤖 *BOT & SYSTEM STATUS* 🤖\n"
+        "        🤖 *BOT & CHAT STATUS* 🤖\n"
         "╚══════════════════════════════╝\n"
-        f"• *Auto Signal:* `{active_flag}`\n"
-        f"• *Private Channel ID:* `{ch_id_disp}`\n"
+        f"• *This Chat Signal:* *{state_badge}*\n"
+        f"• *Channel Lock ID:* `{ch_id_disp}`\n"
         f"• *Last Issue:* `{l_issue}`\n"
         f"• *Target Period:* `{t_issue}`\n"
-        f"• *API History:* `{h_count}` records\n"
-        f"• *Active Chats:* `{v_list}`\n\n"
+        f"• *API History:* `{h_count}` records\n\n"
         + format_stats_block()
     )
 
@@ -754,69 +788,74 @@ def build_full_status_text():
 
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
-    global signals_enabled
-    register_chat(message.chat.id)
-
-    if ENABLE_CHANNEL_LOCK and message.chat.type == "private":
-        user_id = message.from_user.id if message.from_user else message.chat.id
-        if not check_user_in_channel(user_id):
-            send_lock_prompt(message.chat.id, reply_to_msg=message)
-            return
-
-    with state_lock:
-        signals_enabled = True
-
-    bot.reply_to(message, get_welcome_message(), parse_mode="Markdown", reply_markup=get_control_markup())
-    send_instant_snapshot(message.chat.id)
-
-
-@bot.message_handler(commands=["signal"])
-def handle_signal_cmd(message):
-    global signals_enabled
-    register_chat(message.chat.id)
-
-    if not ensure_user_unlocked(message, is_callback=False):
+    is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
+    if not check_access_allowed(message, is_callback=False):
         return
 
-    with state_lock:
-        signals_enabled = True
-    send_instant_snapshot(message.chat.id)
+    set_chat_signal_state(message.chat.id, True)
+    bot.reply_to(message, get_welcome_message(is_group=is_group), parse_mode="Markdown", reply_markup=get_control_markup())
+    send_instant_signal_to_one(message.chat.id)
 
 
-@bot.message_handler(commands=["stop"])
-def handle_stop_cmd(message):
-    global signals_enabled
-    register_chat(message.chat.id)
-
-    if not ensure_user_unlocked(message, is_callback=False):
+@bot.message_handler(commands=["on"])
+def handle_on_cmd(message):
+    is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
+    if not check_access_allowed(message, is_callback=False):
         return
 
-    with state_lock:
-        signals_enabled = False
+    set_chat_signal_state(message.chat.id, True)
+    scope_note = "এই গ্রুপে" if is_group else "এই বটে"
     bot.reply_to(
         message,
-        "⏸ *আনলিমিটেড অটো সিগন্যাল বিরতি দেওয়া হয়েছে।*\nআবার 24/7 চালু করতে `/start` বা `▶️ Start Auto` চাপুন।",
+        f"🟢 *{scope_note} অটো সিগন্যাল চালু করা হয়েছে!*",
+        parse_mode="Markdown",
+        reply_markup=get_control_markup()
+    )
+    send_instant_signal_to_one(message.chat.id)
+
+
+@bot.message_handler(commands=["off", "stop"])
+def handle_off_cmd(message):
+    is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
+    if not check_access_allowed(message, is_callback=False):
+        return
+
+    set_chat_signal_state(message.chat.id, False)
+    scope_note = "এই গ্রুপে" if is_group else "এই বটে"
+    bot.reply_to(
+        message,
+        f"🔴 *{scope_note} সিগন্যাল বন্ধ করা হয়েছে।* আবার চালু করতে `/on` বা `🟢 Signal ON` চাপুন।",
         parse_mode="Markdown",
         reply_markup=get_control_markup()
     )
 
 
+@bot.message_handler(commands=["signal"])
+def handle_signal_cmd(message):
+    if not check_access_allowed(message, is_callback=False):
+        return
+    send_instant_signal_to_one(message.chat.id)
+
+
+@bot.message_handler(commands=["last10"])
+def handle_last10_cmd(message):
+    if not check_access_allowed(message, is_callback=False):
+        return
+    hist = fetch_history()
+    bot.reply_to(message, format_last10_text(hist), parse_mode="Markdown", reply_markup=get_control_markup())
+
+
 @bot.message_handler(commands=["status", "stats"])
 def handle_status(message):
-    register_chat(message.chat.id)
-
-    if not ensure_user_unlocked(message, is_callback=False):
+    if not check_access_allowed(message, is_callback=False):
         return
-
-    bot.reply_to(message, build_full_status_text(), parse_mode="Markdown", reply_markup=get_control_markup())
+    bot.reply_to(message, build_full_status_text(message.chat.id), parse_mode="Markdown", reply_markup=get_control_markup())
 
 
 @bot.message_handler(commands=["mode"])
 def handle_mode_cmd(message):
     global forced_market_mode
-    register_chat(message.chat.id)
-
-    if not ensure_user_unlocked(message, is_callback=False):
+    if not check_access_allowed(message, is_callback=False):
         return
 
     modes = ["AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"]
@@ -833,52 +872,28 @@ def handle_mode_cmd(message):
     )
 
 
-@bot.message_handler(commands=["reset_stats"])
-def handle_reset_stats_cmd(message):
-    register_chat(message.chat.id)
-
-    if not ensure_user_unlocked(message, is_callback=False):
-        return
-
-    reset_all_stats()
-    bot.reply_to(
-        message,
-        "♻️ *সকল সিগন্যাল, উইন/লস ও স্ট্রিক স্ট্যাটস রিসেট করা হয়েছে।*",
-        parse_mode="Markdown",
-        reply_markup=get_control_markup()
-    )
-
-
 @bot.message_handler(content_types=["new_chat_members"])
 def handle_new_member(message):
-    register_chat(message.chat.id)
     if message.chat and message.chat.type == "channel":
         set_detected_channel(message.chat.id)
+        return
 
-    try:
-        bot_id = bot.get_me().id
-    except Exception:
-        bot_id = None
+    if message.chat and message.chat.type in ("group", "supergroup"):
+        set_chat_signal_state(message.chat.id, True)
+        try:
+            bot_id = bot.get_me().id
+        except Exception:
+            bot_id = None
 
-    for member in message.new_chat_members:
-        if bot_id and member.id == bot_id:
-            bot.send_message(
-                message.chat.id,
-                get_welcome_message(),
-                parse_mode="Markdown",
-                reply_markup=get_control_markup()
-            )
-            send_instant_snapshot(message.chat.id)
-        else:
-            name = getattr(member, "first_name", None) or "মেম্বার"
-            try:
+        for member in message.new_chat_members:
+            if bot_id and member.id == bot_id:
                 bot.send_message(
                     message.chat.id,
-                    f"🔔 *Welcome Notification*\nস্বাগতম *{name}*! মাহাদি এনএক্স ডিআরকে বট পরিবারে আপনাকে স্বাগতম।",
-                    parse_mode="Markdown"
+                    get_welcome_message(is_group=True),
+                    parse_mode="Markdown",
+                    reply_markup=get_control_markup()
                 )
-            except Exception:
-                pass
+                send_instant_signal_to_one(message.chat.id)
 
 
 @bot.my_chat_member_handler()
@@ -890,10 +905,8 @@ def handle_my_chat_member(update):
         if chat and chat.id:
             if chat.type == "channel":
                 set_detected_channel(chat.id)
-                if status in ("administrator", "creator", "member"):
-                    notify_admin_event(f"বট প্রাইভেট চ্যানেলে যুক্ত হয়েছে! Channel ID: `{chat.id}`")
-            else:
-                register_chat(chat.id)
+            elif chat.type in ("group", "supergroup") and status in ("administrator", "member", "creator"):
+                set_chat_signal_state(chat.id, True)
     except Exception as e:
         logging.debug(f"my_chat_member_handler note: {e}")
 
@@ -904,15 +917,11 @@ def handle_chat_member_update(update):
         new_status = getattr(update.new_chat_member, "status", "")
         user = getattr(update.new_chat_member, "user", None)
         chat = getattr(update, "chat", None)
-        if chat and chat.id:
-            if chat.type == "channel":
-                set_detected_channel(chat.id)
-            else:
-                register_chat(chat.id)
-        if user and new_status in ("member", "administrator", "creator"):
-            with state_lock:
-                verified_users.add(int(user.id))
-            notify_admin_event(f"নতুন মেম্বার জয়েন করেছে: *{user.first_name}* (`{user.id}`)")
+        if chat and chat.id and chat.type == "channel":
+            set_detected_channel(chat.id)
+            if user and new_status in ("member", "administrator", "creator"):
+                with state_lock:
+                    verified_private_users.add(int(user.id))
     except Exception as e:
         logging.debug(f"chat_member_handler note: {e}")
 
@@ -923,75 +932,64 @@ def handle_channel_post(message):
         set_detected_channel(message.chat.id)
 
 
-@bot.message_handler(func=lambda msg: True, content_types=["text"])
-def handle_any_group_or_private_message(message):
-    if message.chat and message.chat.id is not None:
-        if message.chat.type == "channel":
-            set_detected_channel(message.chat.id)
-        else:
-            cid = str(message.chat.id).strip()
-            if cid:
-                with state_lock:
-                    active_chats.add(cid)
-
-
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback_buttons(call):
-    global signals_enabled, forced_market_mode
+    global forced_market_mode
     user_id = call.from_user.id
-    chat_id = call.message.chat.id if call.message else user_id
-    register_chat(chat_id)
+    chat = call.message.chat if call.message else None
+    chat_id = chat.id if chat else user_id
+    is_group = bool(chat and chat.type in ("group", "supergroup", "channel"))
 
     try:
         if call.data == "verify_channel":
-            if check_user_in_channel(user_id):
-                with state_lock:
-                    signals_enabled = True
-                    verified_users.add(int(user_id))
-                bot.answer_callback_query(call.id, "✅ ভেরিফিকেশন সফল! বট আনলক হয়েছে।")
+            if is_private_user_verified(user_id):
+                set_chat_signal_state(chat_id, True)
+                bot.answer_callback_query(call.id, "✅ চ্যানেল ভেরিফিকেশন সফল! বট আনলক হয়েছে।")
                 try:
                     if call.message:
                         bot.delete_message(chat_id, call.message.message_id)
                 except Exception:
                     pass
-                bot.send_message(chat_id, get_welcome_message(), parse_mode="Markdown", reply_markup=get_control_markup())
-                send_instant_snapshot(chat_id)
-                notify_admin_event(f"ইউজার ভেরিফাই করেছে: *{call.from_user.first_name}* (`{user_id}`)")
+                bot.send_message(chat_id, get_welcome_message(is_group=False), parse_mode="Markdown", reply_markup=get_control_markup())
+                send_instant_signal_to_one(chat_id)
             else:
                 ch_ready = bool(get_effective_channel_id())
                 alert_msg = (
-                    "❌ এখনো প্রাইভেট চ্যানেলে জয়েন করা হয়নি! চ্যানেল জয়েন করে আবার ভেরিফাই করুন।"
+                    "❌ এখনো প্রাইভেট চ্যানেলে জয়েন করা হয়নি! আগে চ্যানেল জয়েন করে ভেরিফাই করুন।"
                     if ch_ready
-                    else "⚠️ প্রাইভেট চ্যানেলে বটকে Admin করে চ্যানেলে একটি মেসেজ দিন, তারপর ভেরিফাই করুন।"
+                    else "🔒 চ্যানেল ভেরিফিকেশন সক্রিয় করতে প্রাইভেট চ্যানেলে বটকে Admin করে চ্যানেলে একটি মেসেজ দিন।"
                 )
                 bot.answer_callback_query(call.id, alert_msg, show_alert=True)
             return
 
-        if not ensure_user_unlocked(call, is_callback=True):
+        if not check_access_allowed(call, is_callback=True):
             return
 
-        if call.data == "start_signal":
-            with state_lock:
-                signals_enabled = True
-            bot.answer_callback_query(call.id, "▶️ 24/7 আনলিমিটেড সিগন্যাল চালু!")
-            bot.send_message(chat_id, get_welcome_message(), parse_mode="Markdown", reply_markup=get_control_markup())
-            send_instant_snapshot(chat_id)
+        if call.data == "signal_on":
+            set_chat_signal_state(chat_id, True)
+            bot.answer_callback_query(call.id, "🟢 সিগন্যাল চালু করা হয়েছে!")
+            scope_note = "এই গ্রুপে" if is_group else "এই বটে"
+            bot.send_message(chat_id, f"🟢 *{scope_note} সিগন্যাল চালু আছে!*", parse_mode="Markdown", reply_markup=get_control_markup())
+            send_instant_signal_to_one(chat_id)
 
-        elif call.data == "stop_signal":
-            with state_lock:
-                signals_enabled = False
-            bot.answer_callback_query(call.id, "⏸ সিগন্যাল বন্ধ করা হয়েছে!")
-            bot.send_message(chat_id, "⏸ *অটো সিগন্যাল বন্ধ রাখা হয়েছে।*", parse_mode="Markdown", reply_markup=get_control_markup())
+        elif call.data == "signal_off":
+            set_chat_signal_state(chat_id, False)
+            bot.answer_callback_query(call.id, "🔴 সিগন্যাল বন্ধ করা হয়েছে!")
+            scope_note = "এই গ্রুপে" if is_group else "এই বটে"
+            bot.send_message(chat_id, f"🔴 *{scope_note} সিগন্যাল বন্ধ করা হয়েছে।*", parse_mode="Markdown", reply_markup=get_control_markup())
 
         elif call.data == "get_signal":
-            with state_lock:
-                signals_enabled = True
             bot.answer_callback_query(call.id, "🎯 লাইভ সিগন্যাল পাঠানো হচ্ছে...")
-            send_instant_snapshot(chat_id)
+            send_instant_signal_to_one(chat_id)
+
+        elif call.data == "show_last10":
+            bot.answer_callback_query(call.id, "📜 শেষ ১০টি রেজাল্ট...")
+            hist = fetch_history()
+            bot.send_message(chat_id, format_last10_text(hist), parse_mode="Markdown", reply_markup=get_control_markup())
 
         elif call.data == "check_status":
             bot.answer_callback_query(call.id, "📊 স্ট্যাটস আপডেট হচ্ছে...")
-            bot.send_message(chat_id, build_full_status_text(), parse_mode="Markdown", reply_markup=get_control_markup())
+            bot.send_message(chat_id, build_full_status_text(chat_id), parse_mode="Markdown", reply_markup=get_control_markup())
 
         elif call.data == "cycle_mode":
             modes = ["AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"]
@@ -1003,16 +1001,6 @@ def handle_callback_buttons(call):
             bot.send_message(
                 chat_id,
                 f"🔀 *মার্কেট প্যাটার্ন মোড সেট হয়েছে:* `{new_m}`",
-                parse_mode="Markdown",
-                reply_markup=get_control_markup()
-            )
-
-        elif call.data == "reset_stats":
-            reset_all_stats()
-            bot.answer_callback_query(call.id, "♻️ স্ট্যাটস রিসেট হয়েছে!")
-            bot.send_message(
-                chat_id,
-                "♻️ *সকল সিগন্যাল, উইন/লস ও স্ট্রিক স্ট্যাটস রিসেট করা হয়েছে।*",
                 parse_mode="Markdown",
                 reply_markup=get_control_markup()
             )
@@ -1066,10 +1054,8 @@ def run_auto_system():
 
     while True:
         try:
-            with state_lock:
-                is_enabled = signals_enabled
-
-            if not is_enabled:
+            eligible = get_eligible_signal_chats()
+            if not eligible:
                 time.sleep(CHECK_INTERVAL)
                 continue
 
