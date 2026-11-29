@@ -15,9 +15,9 @@ BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
 
-# Private channel invite link & ID (required for private bot users ONLY; never for groups)
+# Private channel invite link & ID (for private bot users ONLY; never for groups)
 FORCE_CHANNEL_URL = "https://t.me/+KiTyaxnZGzs5NTNl"
-FORCE_CHANNEL_ID = ""  # Auto-detected when bot is Admin in channel, or put "-100..." here
+FORCE_CHANNEL_ID = ""  # Auto-detected when bot is Admin or receives join request/post
 ENABLE_PRIVATE_CHANNEL_LOCK = True
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
@@ -36,9 +36,9 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
 
 def cleanup_webhook_safely():
     try:
-        bot.remove_webhook(drop_pending_updates=True)
-        time.sleep(1)
-        logging.info("Webhook removed and pending updates cleared.")
+        bot.remove_webhook()
+        time.sleep(0.5)
+        logging.info("Webhook cleaned up safely.")
     except Exception as wh_err:
         logging.warning(f"Webhook cleanup warning: {wh_err}")
 
@@ -124,12 +124,13 @@ current_loss_streak = 0
 highest_win_streak = 0
 highest_loss_streak = 0
 
-# Verified private user IDs (who completed channel join + verify)
+# Verified private user IDs & users who sent channel join request
 verified_private_users = set()
+join_requested_users = set()
 if ADMIN_ID:
     verified_private_users.add(int(ADMIN_ID))
 
-# Chats that have actually interacted with THIS bot instance
+# Chats that have interacted with THIS bot instance
 interacted_chats = set()
 
 # Per-chat signal ON/OFF state: {chat_id_str: bool}
@@ -141,7 +142,7 @@ if ADMIN_ID:
 
 
 # ==========================================
-# PRIVATE CHANNEL LOCK (ONLY FOR PRIVATE USERS)
+# PRIVATE CHANNEL LOCK & JOIN-REQUEST VERIFY
 # ==========================================
 
 def set_detected_channel(cid):
@@ -171,6 +172,12 @@ def is_private_user_verified(user_id):
     if not ENABLE_PRIVATE_CHANNEL_LOCK:
         return True
 
+    # If user already sent a join request to the channel or was already verified, allow verification
+    with state_lock:
+        if uid in join_requested_users or uid in verified_private_users:
+            verified_private_users.add(uid)
+            return True
+
     ch_id = get_effective_channel_id()
     if not ch_id:
         return False
@@ -186,8 +193,6 @@ def is_private_user_verified(user_id):
             with state_lock:
                 verified_private_users.add(uid)
             return True
-        with state_lock:
-            verified_private_users.discard(uid)
         return False
     except ApiTelegramException as e:
         logging.warning(f"Channel check error for user {uid} on {ch_id}: {e}")
@@ -201,7 +206,7 @@ def get_lock_markup():
     markup = types.InlineKeyboardMarkup(row_width=1)
     ch_url = FORCE_CHANNEL_URL if FORCE_CHANNEL_URL else "https://t.me/+KiTyaxnZGzs5NTNl"
     markup.add(
-        types.InlineKeyboardButton("📢 প্রাইভেট চ্যানেল জয়েন করুন", url=ch_url),
+        types.InlineKeyboardButton("📢 প্রাইভেট চ্যানেল জয়েন / রিকোয়েস্ট করুন", url=ch_url),
         types.InlineKeyboardButton("✅ ভেরিফাই করুন", callback_data="verify_channel"),
     )
     return markup
@@ -212,8 +217,8 @@ def send_lock_prompt(chat_id, reply_to_msg=None):
         "╔══════════════════════════════╗\n"
         "       🔒 *বট লকড — CHANNEL LOCK* 🔒\n"
         "╚══════════════════════════════╝\n\n"
-        "নিচের *প্রাইভেট চ্যানেলটি জয়েন করে ভেরিফাই ক্লিক করো*।\n"
-        "ভেরিফাই না করা পর্যন্ত প্রাইভেট বটে কোনো সিগন্যাল যাবে না!\n\n"
+        "নিচের *প্রাইভেট চ্যানেলটি জয়েন বা জয়েন রিকোয়েস্ট পাঠিয়ে ভেরিফাই ক্লিক করো*।\n"
+        "জয়েন রিকোয়েস্ট পাঠালেই আপনি ভেরিফাই করতে পারবেন!\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "⚡ *মাহাদি এনএক্স ডিআরকে প্রিমিয়াম সিস্টেম*"
     )
@@ -234,7 +239,7 @@ def check_access_allowed(message_or_call, is_callback=False):
             return True
         bot.answer_callback_query(
             message_or_call.id,
-            "🔒 আগে চ্যানেল জয়েন করে ভেরিফাই করুন!",
+            "🔒 আগে চ্যানেল জয়েন বা রিকোয়েস্ট পাঠিয়ে ভেরিফাই করুন!",
             show_alert=True
         )
         send_lock_prompt(chat_id)
@@ -304,7 +309,7 @@ def get_welcome_message(is_group=False):
         "আমি হচ্ছি মাহাদি ভাইয়ের ছোট ভাই *মাহাদি এনএক্স ডিআরকে বট*।\n\n"
         f"{scope_txt}\n"
         "🧠 *4-Market Engine:* `ZigZag` • `Trend` • `Flow` • `Markov`\n"
-        "🏆 *Separate Result Alerts:* প্রতি রেজাল্টে আলাদা WIN/LOSS মেসেজ\n\n"
+        "⚡ *Short Result Alerts:* প্রতি রেজাল্টে সংক্ষিপ্ত WIN/LOSS স্ট্যাটাস\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "• `/on` — সিগন্যাল চালু   |   `/off` — সিগন্যাল বন্ধ\n"
         "• `/signal` — সাথে সাথে সিগন্যাল\n"
@@ -634,37 +639,19 @@ def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag):
     )
 
 
-def build_separate_result_text(issue_str, number, actual_result, status, pred_text, sig_num):
+def build_short_result_text(issue_str, is_win):
+    """Short, crisp WIN/LOSS status message: period, win/loss count, and current streak."""
     period_display = format_period_display(issue_str)
     with state_lock:
-        t_sig = total_signals
-        t_win = total_wins
-        t_loss = total_losses
-        h_win = highest_win_streak
-        h_loss = highest_loss_streak
+        w_cnt = total_wins
+        l_cnt = total_losses
         c_win = current_win_streak
         c_loss = current_loss_streak
-        mode_lbl = active_market_mode
 
-    decided = t_win + t_loss
-    win_rate = (t_win / decided * 100.0) if decided > 0 else 0.0
-    is_win_flag = "WIN" in status
-    banner = "🏆 *WIN ALERT — TARGET HIT!* 🏆" if is_win_flag else "💥 *LOSS ALERT — NEXT STEP READY* 💥"
-    streak_line = f"🔥 *Win Streak:* `{c_win}` *(Max: {h_win})*" if is_win_flag else f"🛡️ *Loss Streak:* `{c_loss}` *(Max: {h_loss})*"
-
-    return (
-        "╔══════════════════════════════╗\n"
-        f"   {banner}\n"
-        "╚══════════════════════════════╝\n\n"
-        f"🔢 *Signal:* `#{sig_num}`   |   🧠 *Mode:* `{mode_lbl}`\n"
-        f"📡 *Period:* `{period_display}`\n"
-        f"🎯 *Predicted:* `{pred_text}`   |   🎲 *Actual:* `{number} ({actual_result})`\n"
-        f"🏅 *Result:* *{status}*\n"
-        f"{streak_line}\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📊 *Total:* `{t_sig}` | ✅ *W:* `{t_win}` | ❌ *L:* `{t_loss}` | 🎯 *Acc:* `{win_rate:.1f}%`\n"
-        "🔮 *মাহাদি এনএক্স ডিআরকে বট*"
-    )
+    if is_win:
+        return f"✅ *WIN* | Period `{period_display}` | Win `#{w_cnt}` | Streak `{c_win}`"
+    else:
+        return f"❌ *LOSS* | Period `{period_display}` | Loss `#{l_cnt}` | Streak `{c_loss}`"
 
 
 def get_eligible_signal_chats():
@@ -699,7 +686,7 @@ def _safe_send_message(cid, text, reply_markup=None):
         if "chat not found" in err_low or "bot was blocked" in err_low or "user is deactivated" in err_low:
             with state_lock:
                 interacted_chats.discard(cid)
-            logging.info(f"Chat {cid} has not started this bot token yet; waiting for user/group activity.")
+            logging.info(f"Chat {cid} not yet reachable on this bot token; waiting for activity.")
         else:
             logging.warning(f"Could not send message to Chat {cid}: {e}")
         return False
@@ -732,21 +719,17 @@ def broadcast_signal(target_issue_str, prediction, conf_pct, m_tag):
             send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag)
 
 
-def broadcast_separate_result(issue_str, number, actual_result, status, pred_text, sig_num):
+def broadcast_short_result(issue_str, is_win):
     eligible_chats = get_eligible_signal_chats()
     if not eligible_chats:
         return
 
-    result_msg = build_separate_result_text(issue_str, number, actual_result, status, pred_text, sig_num)
+    short_msg = build_short_result_text(issue_str, is_win)
 
     for cid in eligible_chats:
         if not is_chat_signal_enabled(cid):
             continue
-        if _safe_send_message(cid, result_msg):
-            logging.info(
-                f"SEPARATE RESULT SENT -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
-                f"Result: {number} ({actual_result}) | Status: {status}"
-            )
+        _safe_send_message(cid, short_msg)
 
 
 def send_instant_signal_to_one(chat_id):
@@ -779,7 +762,7 @@ def build_full_status_text(chat_id):
         l_issue = last_processed_issue or "N/A"
         t_issue = target_issue or "N/A"
         h_count = last_history_count
-        ch_id_disp = detected_channel_id or "Not detected yet (Add bot as Admin in channel)"
+        ch_id_disp = detected_channel_id or "Auto-detecting via join request / admin"
 
     state_badge = "🟢 ON" if chat_on else "🔴 OFF"
     return (
@@ -892,6 +875,24 @@ def handle_mode_cmd(message):
     )
 
 
+@bot.chat_join_request_handler()
+def handle_join_request(join_req):
+    """Automatically marks users who send a join request to the channel as eligible to verify."""
+    try:
+        chat = getattr(join_req, "chat", None)
+        user = getattr(join_req, "from_user", None)
+        if chat and chat.id and getattr(chat, "type", "") == "channel":
+            set_detected_channel(chat.id)
+        if user and user.id:
+            uid = int(user.id)
+            with state_lock:
+                join_requested_users.add(uid)
+                verified_private_users.add(uid)
+            logging.info(f"Channel join request recorded & verified for user {uid}")
+    except Exception as e:
+        logging.debug(f"chat_join_request_handler note: {e}")
+
+
 @bot.message_handler(content_types=["new_chat_members"])
 def handle_new_member(message):
     if message.chat and message.chat.type == "channel":
@@ -974,13 +975,11 @@ def handle_callback_buttons(call):
                 bot.send_message(chat_id, get_welcome_message(is_group=False), parse_mode="Markdown", reply_markup=get_control_markup())
                 send_instant_signal_to_one(chat_id)
             else:
-                ch_ready = bool(get_effective_channel_id())
-                alert_msg = (
-                    "❌ এখনো প্রাইভেট চ্যানেলে জয়েন করা হয়নি! আগে চ্যানেল জয়েন করে ভেরিফাই করুন।"
-                    if ch_ready
-                    else "🔒 চ্যানেল ভেরিফিকেশন সক্রিয় করতে প্রাইভেট চ্যানেলে বটকে Admin করে চ্যানেলে একটি মেসেজ দিন।"
+                bot.answer_callback_query(
+                    call.id,
+                    "❌ আগে চ্যানেলে জয়েন বা জয়েন রিকোয়েস্ট পাঠিয়ে ভেরিফাই করুন!",
+                    show_alert=True
                 )
-                bot.answer_callback_query(call.id, alert_msg, show_alert=True)
             return
 
         if not check_access_allowed(call, is_callback=True):
@@ -1035,27 +1034,33 @@ def handle_callback_buttons(call):
 
 def start_telegram_polling():
     logging.info("Telegram polling thread started.")
-    conflict_wait = 10
+    conflict_wait = 12
     while True:
         try:
             bot.infinity_polling(
                 timeout=15,
                 long_polling_timeout=10,
                 skip_pending=True,
-                allowed_updates=["message", "callback_query", "chat_member", "my_chat_member", "channel_post"]
+                allowed_updates=[
+                    "message",
+                    "callback_query",
+                    "chat_member",
+                    "my_chat_member",
+                    "channel_post",
+                    "chat_join_request",
+                ]
             )
-            conflict_wait = 10
+            conflict_wait = 12
         except ApiTelegramException as e:
             err_str = str(e)
             if "409" in err_str or "conflict" in err_str.lower():
-                logging.warning(f"Telegram 409 conflict detected; resetting session & waiting {conflict_wait}s...")
+                logging.warning(f"Telegram 409 conflict detected; waiting {conflict_wait}s for previous instance to release...")
                 try:
                     bot.stop_polling()
                 except Exception:
                     pass
                 time.sleep(conflict_wait)
-                conflict_wait = min(30, conflict_wait + 5)
-                cleanup_webhook_safely()
+                conflict_wait = min(35, conflict_wait + 5)
             else:
                 logging.error(f"Telegram polling error: {e}. Retrying in 5s...")
                 time.sleep(5)
@@ -1115,9 +1120,8 @@ def run_auto_system():
                     ):
                         actual_result = determine_big_small(number)
                         is_win = (cur_pred == actual_result)
-                        status = "✅ WIN" if is_win else "❌ LOSS"
                         record_outcome(is_win)
-                        broadcast_separate_result(issue_number, number, actual_result, status, cur_pred, cur_sig_num)
+                        broadcast_short_result(issue_number, is_win)
 
                     pred, conf_pct, m_tag = analyze_patterns(history)
                     with state_lock:
