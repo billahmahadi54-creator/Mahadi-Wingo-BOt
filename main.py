@@ -129,8 +129,10 @@ verified_private_users = set()
 if ADMIN_ID:
     verified_private_users.add(int(ADMIN_ID))
 
+# Chats that have actually interacted with THIS bot instance
+interacted_chats = set()
+
 # Per-chat signal ON/OFF state: {chat_id_str: bool}
-# Group chat is enabled by default with NO channel lock required
 chat_signal_enabled = {}
 if GROUP_ID and str(GROUP_ID).strip():
     chat_signal_enabled[str(GROUP_ID).strip()] = True
@@ -171,7 +173,6 @@ def is_private_user_verified(user_id):
 
     ch_id = get_effective_channel_id()
     if not ch_id:
-        # Channel ID not yet detected; keep locked for non-admins until bot is Admin in channel
         return False
 
     try:
@@ -223,10 +224,6 @@ def send_lock_prompt(chat_id, reply_to_msg=None):
 
 
 def check_access_allowed(message_or_call, is_callback=False):
-    """
-    Groups/supergroups/channels: ALWAYS allowed without channel lock.
-    Private chats: Requires channel join + verification when ENABLE_PRIVATE_CHANNEL_LOCK is True.
-    """
     if is_callback:
         chat = message_or_call.message.chat if message_or_call.message else None
         user_id = message_or_call.from_user.id
@@ -257,10 +254,20 @@ def check_access_allowed(message_or_call, is_callback=False):
 # CHAT SIGNAL TOGGLES, UI & STATS HELPERS
 # ==========================================
 
+def mark_chat_interacted(chat_id, enable_signals=True):
+    cid = str(chat_id).strip()
+    if cid:
+        with state_lock:
+            interacted_chats.add(cid)
+            if enable_signals:
+                chat_signal_enabled[cid] = True
+
+
 def set_chat_signal_state(chat_id, enabled):
     cid = str(chat_id).strip()
     if cid:
         with state_lock:
+            interacted_chats.add(cid)
             chat_signal_enabled[cid] = bool(enabled)
 
 
@@ -661,45 +668,53 @@ def build_separate_result_text(issue_str, number, actual_result, status, pred_te
 
 
 def get_eligible_signal_chats():
-    """
-    Returns list of chat IDs eligible for automatic signals:
-    - Any group/supergroup where signals are ON (no channel lock)
-    - Any private user who is verified via channel lock AND has signals ON
-    """
     with state_lock:
         enabled_map = dict(chat_signal_enabled)
         verified_users_copy = set(verified_private_users)
+        interacted_copy = set(interacted_chats)
 
     eligible = []
     for cid, is_on in enabled_map.items():
         if not is_on:
             continue
-        # Negative IDs (-100... or -...) are groups/channels -> never locked by private channel gate
         if cid.startswith("-"):
-            eligible.append(cid)
+            if cid in interacted_copy:
+                eligible.append(cid)
         else:
             try:
                 uid = int(cid)
             except ValueError:
                 continue
-            if uid in verified_users_copy:
+            if uid in verified_users_copy and cid in interacted_copy:
                 eligible.append(cid)
     return eligible
+
+
+def _safe_send_message(cid, text, reply_markup=None):
+    try:
+        bot.send_message(cid, text, parse_mode="Markdown", reply_markup=reply_markup)
+        return True
+    except ApiTelegramException as e:
+        err_low = str(e).lower()
+        if "chat not found" in err_low or "bot was blocked" in err_low or "user is deactivated" in err_low:
+            with state_lock:
+                interacted_chats.discard(cid)
+            logging.info(f"Chat {cid} has not started this bot token yet; waiting for user/group activity.")
+        else:
+            logging.warning(f"Could not send message to Chat {cid}: {e}")
+        return False
 
 
 def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag):
     cid = str(chat_id).strip()
     message = build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag)
-    try:
-        bot.send_message(cid, message, parse_mode="Markdown")
+    ok = _safe_send_message(cid, message)
+    if ok:
         logging.info(
             f"SIGNAL SENT -> Chat: {cid} | Signal #{sig_num} | "
             f"Period: {format_period_display(target_issue_str)} | Prediction: {prediction}"
         )
-        return True
-    except ApiTelegramException as e:
-        logging.warning(f"Could not send signal to Chat {cid}: {e}")
-        return False
+    return ok
 
 
 def broadcast_signal(target_issue_str, prediction, conf_pct, m_tag):
@@ -727,21 +742,19 @@ def broadcast_separate_result(issue_str, number, actual_result, status, pred_tex
     for cid in eligible_chats:
         if not is_chat_signal_enabled(cid):
             continue
-        try:
-            bot.send_message(cid, result_msg, parse_mode="Markdown")
+        if _safe_send_message(cid, result_msg):
             logging.info(
                 f"SEPARATE RESULT SENT -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
                 f"Result: {number} ({actual_result}) | Status: {status}"
             )
-        except ApiTelegramException as e:
-            logging.warning(f"Could not send separate result to Chat {cid}: {e}")
 
 
 def send_instant_signal_to_one(chat_id):
     cid = str(chat_id).strip()
+    mark_chat_interacted(cid, enable_signals=True)
     history = fetch_history()
     if not history:
-        bot.send_message(cid, "⚠️ API থেকে এখন ডেটা পাওয়া যাচ্ছে না, একটু পর আবার চেষ্টা করুন।")
+        _safe_send_message(cid, "⚠️ API থেকে এখন ডেটা পাওয়া যাচ্ছে না, একটু পর আবার চেষ্টা করুন।")
         return
 
     issue_number, _ = history[-1]
@@ -753,7 +766,7 @@ def send_instant_signal_to_one(chat_id):
 
     ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, conf_pct, m_tag)
     if not ok:
-        bot.send_message(
+        _safe_send_message(
             cid,
             "⚠️ এই চ্যাট/গ্রুপে মেসেজ পাঠাতে সমস্যা হচ্ছে। বটকে গ্রুপে অ্যাড করে Send Message পারমিশন দিন।"
         )
@@ -788,6 +801,7 @@ def build_full_status_text(chat_id):
 
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
+    mark_chat_interacted(message.chat.id, enable_signals=True)
     is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
     if not check_access_allowed(message, is_callback=False):
         return
@@ -799,6 +813,7 @@ def handle_start(message):
 
 @bot.message_handler(commands=["on"])
 def handle_on_cmd(message):
+    mark_chat_interacted(message.chat.id, enable_signals=True)
     is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
     if not check_access_allowed(message, is_callback=False):
         return
@@ -816,6 +831,7 @@ def handle_on_cmd(message):
 
 @bot.message_handler(commands=["off", "stop"])
 def handle_off_cmd(message):
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
     if not check_access_allowed(message, is_callback=False):
         return
@@ -832,6 +848,7 @@ def handle_off_cmd(message):
 
 @bot.message_handler(commands=["signal"])
 def handle_signal_cmd(message):
+    mark_chat_interacted(message.chat.id, enable_signals=True)
     if not check_access_allowed(message, is_callback=False):
         return
     send_instant_signal_to_one(message.chat.id)
@@ -839,6 +856,7 @@ def handle_signal_cmd(message):
 
 @bot.message_handler(commands=["last10"])
 def handle_last10_cmd(message):
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     if not check_access_allowed(message, is_callback=False):
         return
     hist = fetch_history()
@@ -847,6 +865,7 @@ def handle_last10_cmd(message):
 
 @bot.message_handler(commands=["status", "stats"])
 def handle_status(message):
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     if not check_access_allowed(message, is_callback=False):
         return
     bot.reply_to(message, build_full_status_text(message.chat.id), parse_mode="Markdown", reply_markup=get_control_markup())
@@ -855,6 +874,7 @@ def handle_status(message):
 @bot.message_handler(commands=["mode"])
 def handle_mode_cmd(message):
     global forced_market_mode
+    mark_chat_interacted(message.chat.id, enable_signals=False)
     if not check_access_allowed(message, is_callback=False):
         return
 
@@ -879,7 +899,7 @@ def handle_new_member(message):
         return
 
     if message.chat and message.chat.type in ("group", "supergroup"):
-        set_chat_signal_state(message.chat.id, True)
+        mark_chat_interacted(message.chat.id, enable_signals=True)
         try:
             bot_id = bot.get_me().id
         except Exception:
@@ -906,7 +926,7 @@ def handle_my_chat_member(update):
             if chat.type == "channel":
                 set_detected_channel(chat.id)
             elif chat.type in ("group", "supergroup") and status in ("administrator", "member", "creator"):
-                set_chat_signal_state(chat.id, True)
+                mark_chat_interacted(chat.id, enable_signals=True)
     except Exception as e:
         logging.debug(f"my_chat_member_handler note: {e}")
 
@@ -939,6 +959,7 @@ def handle_callback_buttons(call):
     chat = call.message.chat if call.message else None
     chat_id = chat.id if chat else user_id
     is_group = bool(chat and chat.type in ("group", "supergroup", "channel"))
+    mark_chat_interacted(chat_id, enable_signals=True)
 
     try:
         if call.data == "verify_channel":
