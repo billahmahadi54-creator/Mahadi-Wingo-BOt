@@ -31,6 +31,12 @@ PREMIUM_PACKAGES = {
     "pack_20_win": {"wins": 20, "cost": 180, "label": "20 Guaranteed WIN Signals"},
 }
 
+COIN_TOPUP_PACKS = [
+    {"coins": 50, "bdt": "50 BDT", "tag": "Starter (5 WIN Pack)"},
+    {"coins": 100, "bdt": "95 BDT", "tag": "Pro (10 WIN Pack)"},
+    {"coins": 200, "bdt": "180 BDT", "tag": "VIP (20+ WIN Pack)"},
+]
+
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
 CHECK_INTERVAL = 3
 
@@ -61,20 +67,14 @@ def get_bot_username():
     return "YourBotUsername"
 
 
-def resolve_polling_conflict_once():
-    """Clears webhook and drains stale updates so 409 conflicts settle cleanly."""
+def clear_webhook_quietly():
     try:
         bot.remove_webhook()
     except Exception:
         pass
-    try:
-        updates = bot.get_updates(timeout=1, limit=50)
-        if updates:
-            last_id = max(u.update_id for u in updates)
-            bot.get_updates(offset=last_id + 1, timeout=1, limit=1)
-    except Exception:
-        pass
 
+
+clear_webhook_quietly()
 
 # Public slash commands only (/admin mahadi is intentionally kept secret and hidden from menu)
 try:
@@ -165,6 +165,7 @@ if ADMIN_ID:
 # Referral & Economy state
 user_coins = {}              # {user_id_int: int}
 user_premium_wins = {}       # {user_id_int: int} remaining guaranteed WIN signals
+active_premium_session = {}  # {user_id_int: bool} whether user has an active guaranteed-WIN tier
 pending_referrer_of = {}     # {referred_user_id_int: referrer_user_id_int}
 rewarded_referrals = set()   # set of referred_user_id_int already rewarded
 user_refer_count = {}        # {referrer_user_id_int: int}
@@ -187,6 +188,8 @@ def ensure_user_wallet(user_id):
             user_coins[uid] = 0
         if uid not in user_premium_wins:
             user_premium_wins[uid] = 0
+        if uid not in active_premium_session:
+            active_premium_session[uid] = False
         if uid not in user_refer_count:
             user_refer_count[uid] = 0
 
@@ -195,7 +198,12 @@ def get_user_wallet(user_id):
     ensure_user_wallet(user_id)
     uid = int(user_id)
     with state_lock:
-        return user_coins.get(uid, 0), user_premium_wins.get(uid, 0), user_refer_count.get(uid, 0)
+        return (
+            user_coins.get(uid, 0),
+            user_premium_wins.get(uid, 0),
+            user_refer_count.get(uid, 0),
+            bool(active_premium_session.get(uid, False)),
+        )
 
 
 def build_refer_link(user_id):
@@ -250,7 +258,11 @@ def get_reply_menu_keyboard():
     )
     kb.add(
         types.KeyboardButton("🪙 My Coins"),
+        types.KeyboardButton("💳 Buy Coins"),
+    )
+    kb.add(
         types.KeyboardButton("🎯 Live Signal"),
+        types.KeyboardButton("📊 Stats"),
     )
     kb.add(
         types.KeyboardButton("🟢 Signal ON"),
@@ -258,7 +270,6 @@ def get_reply_menu_keyboard():
     )
     kb.add(
         types.KeyboardButton("📜 Last 10"),
-        types.KeyboardButton("📊 Stats"),
     )
     return kb
 
@@ -269,6 +280,16 @@ def get_premium_packages_markup():
         types.InlineKeyboardButton("⚡ 5 Guaranteed WIN Signals — 50 Coins", callback_data="buy_pack_5_win"),
         types.InlineKeyboardButton("🔥 10 Guaranteed WIN Signals — 100 Coins", callback_data="buy_pack_10_win"),
         types.InlineKeyboardButton("👑 20 Guaranteed WIN Signals — 180 Coins", callback_data="buy_pack_20_win"),
+        types.InlineKeyboardButton("💳 Buy Coins (Bkash)", callback_data="inline_buy_coins"),
+        types.InlineKeyboardButton("🔗 Get Refer Link (+50 Coins)", callback_data="inline_refer"),
+    )
+    return markup
+
+
+def get_buy_coins_markup():
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("💎 Buy Premium WIN Signals", callback_data="inline_premium"),
         types.InlineKeyboardButton("🔗 Get Refer Link (+50 Coins)", callback_data="inline_refer"),
     )
     return markup
@@ -279,10 +300,10 @@ def get_control_inline_markup():
     markup.add(
         types.InlineKeyboardButton("🔗 Get Refer Link", callback_data="inline_refer"),
         types.InlineKeyboardButton("💎 Buy Premium Signals", callback_data="inline_premium"),
+        types.InlineKeyboardButton("💳 Buy Coins", callback_data="inline_buy_coins"),
+        types.InlineKeyboardButton("🎯 Live Signal", callback_data="get_signal"),
         types.InlineKeyboardButton("🟢 Signal ON", callback_data="signal_on"),
         types.InlineKeyboardButton("🔴 Signal OFF", callback_data="signal_off"),
-        types.InlineKeyboardButton("🎯 Live Signal", callback_data="get_signal"),
-        types.InlineKeyboardButton("🔀 Switch Mode", callback_data="cycle_mode"),
     )
     return markup
 
@@ -443,10 +464,10 @@ def get_welcome_message(is_group=False, user_id=None):
         scope_txt = "👥 *Group Mode:* চ্যানেল লক ছাড়াই সরাসরি সিগন্যাল ও রেজাল্ট চালু আছে!"
         wallet_line = ""
     else:
-        coins, prem_wins, ref_cnt = get_user_wallet(user_id or ADMIN_ID)
+        coins, prem_wins, ref_cnt, _ = get_user_wallet(user_id or ADMIN_ID)
         scope_txt = "🔐 *Private Mode:* চ্যানেল ভেরিফিকেশন সম্পন্ন ও আনলক হয়েছে!"
         wallet_line = (
-            f"🪙 *Coins:* `{coins}`  |  💎 *Guaranteed WIN:* `{prem_wins}`  |  👥 *Refers:* `{ref_cnt}`\n"
+            f"🪙 *Coins:* `{coins}`  |  💎 *Guaranteed WIN left:* `{prem_wins}`  |  👥 *Refers:* `{ref_cnt}`\n"
             f"📱 *Bkash number:* `{BKASH_NUMBER}`\n"
         )
 
@@ -460,19 +481,19 @@ def get_welcome_message(is_group=False, user_id=None):
         f"{wallet_line}"
         "🎁 *Refer Bonus:* প্রতি সফল রেফারে *+50 Coins* দিয়ে Guaranteed WIN সিগন্যাল কিনুন!\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "নিচের কিবোর্ড মেনু থেকে *🔗 Get Refer Link* ও *💎 Buy Premium Signals* ব্যবহার করুন।"
+        "নিচের কিবোর্ড মেনু থেকে *🔗 Get Refer Link*, *💎 Buy Premium Signals* ও *💳 Buy Coins* ব্যবহার করুন।"
     )
 
 
 def build_wallet_and_refer_text(user_id):
-    coins, prem_wins, ref_cnt = get_user_wallet(user_id)
+    coins, prem_wins, ref_cnt, _ = get_user_wallet(user_id)
     link = build_refer_link(user_id)
     return (
         "╔══════════════════════════════╗\n"
         "      🔗 *REFER & EARN 50 COINS* 🔗\n"
         "╚══════════════════════════════╝\n\n"
         f"🪙 *Your Balance:* `{coins} Coins`\n"
-        f"💎 *Guaranteed WIN Credits:* `{prem_wins}`\n"
+        f"💎 *Guaranteed WIN Credits left:* `{prem_wins}`\n"
         f"👥 *Verified Referrals:* `{ref_cnt}`\n"
         f"📱 *Bkash number:* `{BKASH_NUMBER}`\n\n"
         "📌 *আপনার রেফার লিংক:*\n"
@@ -483,24 +504,48 @@ def build_wallet_and_refer_text(user_id):
 
 
 def build_premium_shop_text(user_id):
-    coins, prem_wins, _ = get_user_wallet(user_id)
+    coins, prem_wins, _, is_active = get_user_wallet(user_id)
+    status_lbl = "🟢 ACTIVE" if is_active and prem_wins > 0 else "⚪ INACTIVE"
     return (
         "╔══════════════════════════════╗\n"
         "    💎 *BUY PREMIUM WIN SIGNALS* 💎\n"
         "╚══════════════════════════════╝\n\n"
         f"🪙 *Available Coins:* `{coins} Coins`\n"
-        f"🏆 *Active Guaranteed WIN Left:* `{prem_wins}`\n"
+        f"🏆 *Guaranteed WIN Left:* `{prem_wins}` (`{status_lbl}`)\n"
         f"📱 *Bkash number:* `{BKASH_NUMBER}`\n\n"
         "📦 *প্যাকেজসমূহ (Guaranteed WIN Signals):*\n"
         "• *5 WIN Signals* → `50 Coins`\n"
         "• *10 WIN Signals* → `100 Coins`\n"
         "• *20 WIN Signals* → `180 Coins`\n\n"
-        "কয়েন দিয়ে ইনস্ট্যান্ট নিতে নিচের বাটনে চাপুন অথবা সরাসরি বিকাশে সেন্ড মানি করে অ্যাডমিনের সাথে যোগাযোগ করুন।"
+        "💡 *নিয়ম:* লস হলে আপনার Guaranteed WIN ক্রেডিট **কমবে না**। শুধুমাত্র **WIN** হলেই ক্রেডিট ১ করে কমবে; নির্ধারিত সংখ্যক WIN পূর্ণ হলে সিগন্যাল প্যাক ফিনিশ হবে।"
     )
 
 
+def build_buy_coins_text(user_id):
+    coins, prem_wins, _, _ = get_user_wallet(user_id)
+    lines = [
+        "╔══════════════════════════════╗",
+        "         💳 *BUY COINS (BKASH)* 💳",
+        "╚══════════════════════════════╝",
+        "",
+        f"🪙 *Current Coins:* `{coins} Coins`",
+        f"💎 *Guaranteed WIN Left:* `{prem_wins}`",
+        f"📱 *Bkash number:* `{BKASH_NUMBER}`",
+        "",
+        "💰 *Coin Packs:*",
+    ]
+    for p in COIN_TOPUP_PACKS:
+        lines.append(f"• `{p['coins']} Coins` → *{p['bdt']}* ({p['tag']})")
+    lines.extend([
+        "",
+        "1️⃣ উপরের বিকাশ নম্বর `` `01750910080` `` কপি করে *Send Money* করুন।",
+        "2️⃣ পেমেন্টের পর ট্রানজেকশন/স্ক্রিনশটসহ অ্যাডমিনকে মেসেজ দিন, কয়েন অ্যাড হয়ে গেলে *💎 Buy Premium Signals* থেকে প্যাক নিতে পারবেন।",
+    ])
+    return "\n".join(lines)
+
+
 def build_secret_admin_panel_text(admin_uid):
-    coins, prem_wins, ref_cnt = get_user_wallet(admin_uid)
+    coins, prem_wins, ref_cnt, is_active = get_user_wallet(admin_uid)
     with state_lock:
         v_users = len(verified_private_users)
         j_reqs = len(join_requested_users)
@@ -510,8 +555,8 @@ def build_secret_admin_panel_text(admin_uid):
         "╔══════════════════════════════╗\n"
         "       🕵️ *SECRET ADMIN CONSOLE* 🕵️\n"
         "╚══════════════════════════════╝\n\n"
-        f"• *Admin Coins:* `{coins}` | *Prem WIN:* `{prem_wins}` | *Refers:* `{ref_cnt}`\n"
-        f"• *Verified Users:* `{v_users}` | *Join Requests:* `{j_reqs}`\n"
+        f"• *Admin Coins:* `{coins}` | *Prem WIN:* `{prem_wins}` (`{'ON' if is_active else 'OFF'}`)\n"
+        f"• *Refers:* `{ref_cnt}` | *Verified Users:* `{v_users}` | *Join Reqs:* `{j_reqs}`\n"
         f"• *Active Signal Chats:* `{active_c}`\n"
         f"• *Channel ID:* `{ch_id}`\n"
         f"• *Bkash number:* `{BKASH_NUMBER}`\n\n"
@@ -602,14 +647,34 @@ def reset_all_stats():
         highest_loss_streak = 0
 
 
-def consume_premium_win_if_any(user_id):
+def settle_premium_win_outcome(user_id, is_win):
+    """
+    Guaranteed WIN accounting rule:
+    - Losses DO NOT deduct guaranteed WIN credits.
+    - Each WIN deducts 1 guaranteed WIN credit.
+    - When remaining guaranteed WIN reaches 0, the premium tier finishes.
+    Returns (had_active_tier, deducted_now, remaining_wins, just_finished).
+    """
     uid = int(user_id)
     with state_lock:
+        if not active_premium_session.get(uid, False):
+            return False, False, user_premium_wins.get(uid, 0), False
+
         rem = user_premium_wins.get(uid, 0)
-        if rem > 0:
-            user_premium_wins[uid] = rem - 1
-            return True, rem - 1
-    return False, 0
+        if rem <= 0:
+            active_premium_session[uid] = False
+            return False, False, 0, False
+
+        if not is_win:
+            # Loss does NOT count toward guaranteed WIN consumption
+            return True, False, rem, False
+
+        rem_after = rem - 1
+        user_premium_wins[uid] = rem_after
+        if rem_after <= 0:
+            active_premium_session[uid] = False
+            return True, True, 0, True
+        return True, True, rem_after, False
 
 
 # ==========================================
@@ -840,12 +905,12 @@ def format_period_display(issue_str):
     return issue_str[-5:] if len(issue_str) >= 5 else issue_str
 
 
-def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, is_premium=False):
+def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, prem_left=0):
     period_display = format_period_display(target_issue_str)
     with state_lock:
         mode_lbl = active_market_mode
     side_badge = "🔴 *BIG*" if prediction == "BIG" else "🟢 *SMALL*"
-    tier_line = "💎 *Tier:* `GUARANTEED WIN SIGNAL`\n" if is_premium else ""
+    tier_line = f"💎 *Tier:* `GUARANTEED WIN` (`{prem_left} WIN left`)\n" if prem_left > 0 else ""
     return (
         "╔══════════════════════════════╗\n"
         "      🎯 *WINGO 30S LIVE SIGNAL* 🎯\n"
@@ -913,9 +978,9 @@ def _safe_send_message(cid, text, reply_markup=None):
         return False
 
 
-def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, is_premium=False):
+def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, prem_left=0):
     cid = str(chat_id).strip()
-    message = build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, is_premium=is_premium)
+    message = build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, prem_left=prem_left)
     return _safe_send_message(cid, message)
 
 
@@ -932,20 +997,16 @@ def broadcast_signal(target_issue_str, prediction, conf_pct, m_tag):
     for cid in eligible_chats:
         if not is_chat_signal_enabled(cid):
             continue
-        is_prem = False
+        prem_left = 0
         if not cid.startswith("-"):
             try:
                 uid = int(cid)
-                used_prem, rem_left = consume_premium_win_if_any(uid)
-                if used_prem:
-                    is_prem = True
-                    _safe_send_message(
-                        cid,
-                        f"💎 *Premium Guaranteed WIN Active* — Remaining WIN signals: `{rem_left}`"
-                    )
+                _, p_rem, _, p_act = get_user_wallet(uid)
+                if p_act and p_rem > 0:
+                    prem_left = p_rem
             except ValueError:
                 pass
-        send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag, is_premium=is_prem)
+        send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag, prem_left=prem_left)
 
 
 def broadcast_short_result(issue_str, is_win):
@@ -955,8 +1016,32 @@ def broadcast_short_result(issue_str, is_win):
 
     short_msg = build_short_result_text(issue_str, is_win)
     for cid in eligible_chats:
-        if is_chat_signal_enabled(cid):
-            _safe_send_message(cid, short_msg)
+        if not is_chat_signal_enabled(cid):
+            continue
+        _safe_send_message(cid, short_msg)
+
+        if not cid.startswith("-"):
+            try:
+                uid = int(cid)
+                had_tier, deducted_now, rem_left, just_finished = settle_premium_win_outcome(uid, is_win)
+                if had_tier:
+                    if not is_win:
+                        _safe_send_message(
+                            cid,
+                            f"🛡️ *Guaranteed WIN Protected:* Loss did not reduce your credit (`{rem_left} WIN left`)."
+                        )
+                    elif deducted_now and just_finished:
+                        _safe_send_message(
+                            cid,
+                            "🏁 *Guaranteed WIN Package Finished!* আপনার সব Guaranteed WIN সিগন্যাল সম্পন্ন হয়েছে।"
+                        )
+                    elif deducted_now:
+                        _safe_send_message(
+                            cid,
+                            f"💎 *WIN Counted!* Guaranteed WIN remaining: `{rem_left}`"
+                        )
+            except ValueError:
+                pass
 
 
 def send_instant_signal_to_one(chat_id):
@@ -974,7 +1059,17 @@ def send_instant_signal_to_one(chat_id):
     with state_lock:
         cur_sig_num = total_signals if total_signals > 0 else 1
 
-    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, conf_pct, m_tag, is_premium=False)
+    prem_left = 0
+    if not cid.startswith("-"):
+        try:
+            uid = int(cid)
+            _, p_rem, _, p_act = get_user_wallet(uid)
+            if p_act and p_rem > 0:
+                prem_left = p_rem
+        except ValueError:
+            pass
+
+    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, conf_pct, m_tag, prem_left=prem_left)
     if not ok:
         _safe_send_message(
             cid,
@@ -994,7 +1089,7 @@ def build_full_status_text(chat_id, user_id=None):
     state_badge = "🟢 ON" if chat_on else "🔴 OFF"
     wallet_part = ""
     if user_id and not cid.startswith("-"):
-        coins, prem_wins, ref_cnt = get_user_wallet(user_id)
+        coins, prem_wins, ref_cnt, _ = get_user_wallet(user_id)
         wallet_part = (
             f"• *Coins:* `{coins}` | *Guaranteed WIN:* `{prem_wins}` | *Refers:* `{ref_cnt}`\n"
             f"• *Bkash number:* `{BKASH_NUMBER}`\n"
@@ -1185,6 +1280,7 @@ def handle_reply_menu_text(message):
         "🔗 Get Refer Link",
         "💎 Buy Premium Signals",
         "🪙 My Coins",
+        "💳 Buy Coins",
         "🎯 Live Signal",
         "🟢 Signal ON",
         "🔴 Signal OFF",
@@ -1206,7 +1302,7 @@ def handle_reply_menu_text(message):
     elif txt == "💎 Buy Premium Signals":
         bot.reply_to(message, build_premium_shop_text(uid), parse_mode="Markdown", reply_markup=get_premium_packages_markup())
     elif txt == "🪙 My Coins":
-        coins, prem_wins, ref_cnt = get_user_wallet(uid)
+        coins, prem_wins, ref_cnt, _ = get_user_wallet(uid)
         bot.reply_to(
             message,
             f"🪙 *Coins:* `{coins}`  |  💎 *Guaranteed WIN:* `{prem_wins}`  |  👥 *Refers:* `{ref_cnt}`\n"
@@ -1214,6 +1310,8 @@ def handle_reply_menu_text(message):
             parse_mode="Markdown",
             reply_markup=get_reply_menu_keyboard()
         )
+    elif txt == "💳 Buy Coins":
+        bot.reply_to(message, build_buy_coins_text(uid), parse_mode="Markdown", reply_markup=get_buy_coins_markup())
     elif txt == "🎯 Live Signal":
         send_instant_signal_to_one(message.chat.id)
     elif txt == "🟢 Signal ON":
@@ -1329,16 +1427,18 @@ def _process_package_purchase(call, pack_key):
             return
         user_coins[uid] = bal - cost
         user_premium_wins[uid] = user_premium_wins.get(uid, 0) + wins_added
+        active_premium_session[uid] = True
         new_bal = user_coins[uid]
         new_wins = user_premium_wins[uid]
 
     bot.answer_callback_query(call.id, f"✅ {wins_added} Guaranteed WIN Signals যুক্ত হয়েছে!")
     bot.send_message(
         chat_id,
-        "🎉 *Premium Package Activated!*\n"
+        "🎉 *Guaranteed WIN Package Activated!*\n"
         f"• *Package:* `{pkg['label']}`\n"
         f"• *Spent:* `{cost} Coins`  |  *Remaining Coins:* `{new_bal}`\n"
-        f"• *Total Guaranteed WIN Left:* `{new_wins}`\n"
+        f"• *Guaranteed WIN Credits Left:* `{new_wins}`\n"
+        "• *Note:* Loss হলে ক্রেডিট কমবে না; কেবল WIN হলেই ১ করে কমবে।\n"
         f"• *Bkash number:* `{BKASH_NUMBER}`",
         parse_mode="Markdown",
         reply_markup=get_reply_menu_keyboard()
@@ -1416,6 +1516,10 @@ def handle_callback_buttons(call):
             bot.answer_callback_query(call.id, "💎 প্রিমিয়াম সিগন্যাল প্যাক...")
             bot.send_message(chat_id, build_premium_shop_text(user_id), parse_mode="Markdown", reply_markup=get_premium_packages_markup())
 
+        elif call.data == "inline_buy_coins":
+            bot.answer_callback_query(call.id, "💳 Buy Coins প্যানেল...")
+            bot.send_message(chat_id, build_buy_coins_text(user_id), parse_mode="Markdown", reply_markup=get_buy_coins_markup())
+
         elif call.data in ("buy_pack_5_win", "buy_pack_10_win", "buy_pack_20_win"):
             pack_key = call.data.replace("buy_", "", 1)
             _process_package_purchase(call, pack_key)
@@ -1450,16 +1554,12 @@ def handle_callback_buttons(call):
 
 
 # ==========================================
-# TELEGRAM POLLING (409-RESILIENT LOOP)
+# TELEGRAM POLLING (INSTANT START & 409-SAFE)
 # ==========================================
 
 def start_telegram_polling():
-    # Give previous deploy container time to shut down cleanly
-    time.sleep(12)
-    resolve_polling_conflict_once()
-    logging.info("Telegram polling thread started.")
-
-    conflict_wait = 15
+    logging.info("Telegram polling thread started immediately.")
+    conflict_wait = 10
     while True:
         try:
             bot.infinity_polling(
@@ -1475,20 +1575,20 @@ def start_telegram_polling():
                     "chat_join_request",
                 ]
             )
-            conflict_wait = 15
+            conflict_wait = 10
         except ApiTelegramException as e:
             err_str = str(e)
             if "409" in err_str or "conflict" in err_str.lower():
-                logging.warning(f"409 conflict detected; waiting {conflict_wait}s for previous instance to release...")
+                logging.warning(f"409 conflict detected; backing off {conflict_wait}s...")
                 time.sleep(conflict_wait)
-                resolve_polling_conflict_once()
-                conflict_wait = min(45, conflict_wait + 10)
+                clear_webhook_quietly()
+                conflict_wait = min(30, conflict_wait + 5)
             else:
-                logging.error(f"Telegram polling error: {e}. Retrying in 5s...")
-                time.sleep(5)
+                logging.error(f"Telegram polling error: {e}. Retrying in 3s...")
+                time.sleep(3)
         except Exception as e:
-            logging.error(f"Polling unexpected error: {e}. Retrying in 5s...")
-            time.sleep(5)
+            logging.error(f"Polling unexpected error: {e}. Retrying in 3s...")
+            time.sleep(3)
 
 
 # ==========================================
@@ -1519,7 +1619,6 @@ def run_auto_system():
                     is_new_issue = (issue_number != last_processed_issue)
                     cur_target = target_issue
                     cur_pred = pending_prediction
-                    cur_sig_num = total_signals
 
                 if is_first:
                     pred, conf_pct, m_tag = analyze_patterns(history)
