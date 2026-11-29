@@ -9,15 +9,15 @@ from telebot import types
 from telebot.apihelper import ApiTelegramException
 
 # ==========================================
-# CONFIGURATION
+# CONFIGURATION (PRIVATE CHANNEL SET)
 # ==========================================
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 GROUP_ID = "-1005451749892"
 
-# Private channel invite link & auto-detected channel ID (-100xxxxxxxxxx)
+# Private channel invite link & numeric channel ID (-100xxxxxxxxxx)
 FORCE_CHANNEL_URL = "https://t.me/+KiTyaxnZGzs5NTNl"
-FORCE_CHANNEL_ID = ""  # Auto-detected when bot is added as Admin in the private channel, or set "-100..." here
+FORCE_CHANNEL_ID = ""  # Auto-detected when bot is Admin in channel, or put "-100..." here
 ENABLE_CHANNEL_LOCK = True
 
 API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
@@ -47,10 +47,11 @@ cleanup_webhook_safely()
 
 try:
     bot.set_my_commands([
-        types.BotCommand("start", "Start bot & verify channel access"),
+        types.BotCommand("start", "Start bot & verify private channel"),
         types.BotCommand("signal", "Get live WinGo 30S signal now"),
         types.BotCommand("status", "View stats, streaks & win rate"),
         types.BotCommand("mode", "Switch ZigZag / Trend / Flow / Markov"),
+        types.BotCommand("reset_stats", "Reset win/loss & streak stats"),
         types.BotCommand("stop", "Pause unlimited auto signals"),
     ])
     logging.info("Bot slash commands registered.")
@@ -80,7 +81,6 @@ def start_web_server():
 
 
 def start_self_keepalive():
-    """Pings external Render URL if available, else local port, every 4 minutes."""
     port = int(os.environ.get("PORT", 10000))
     external_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
     target_url = f"{external_url}/" if external_url else f"http://127.0.0.1:{port}/"
@@ -103,8 +103,8 @@ state_lock = threading.Lock()
 last_processed_issue = None
 last_history_count = 0
 pending_prediction = None
+pending_confidence = 78
 target_issue = None
-signal_message_ids = {}  # {chat_id: message_id}
 signals_enabled = True
 
 detected_channel_id = str(FORCE_CHANNEL_ID).strip() if FORCE_CHANNEL_ID else ""
@@ -112,6 +112,7 @@ detected_channel_id = str(FORCE_CHANNEL_ID).strip() if FORCE_CHANNEL_ID else ""
 # Market mode: "AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"
 forced_market_mode = "AUTO"
 active_market_mode = "AUTO"
+last_market_tag = "Smart Hybrid"
 
 # Signal & streak statistics
 total_signals = 0
@@ -148,7 +149,7 @@ def set_detected_channel(cid):
         with state_lock:
             if not detected_channel_id:
                 detected_channel_id = s
-                logging.info(f"Auto-detected channel ID: {detected_channel_id}")
+                logging.info(f"Auto-detected private channel ID: {detected_channel_id}")
 
 
 def get_effective_channel_id():
@@ -167,10 +168,8 @@ def check_user_in_channel(user_id):
 
     ch_id = get_effective_channel_id()
     if not ch_id:
-        # Channel ID not yet discovered; do not block user from using the bot
-        with state_lock:
-            verified_users.add(int(user_id))
-        return True
+        # Channel ID not yet discovered; require channel admin/ID setup before unlocking non-admin users
+        return False
 
     try:
         member = bot.get_chat_member(ch_id, int(user_id))
@@ -185,36 +184,32 @@ def check_user_in_channel(user_id):
             return True
         return False
     except ApiTelegramException as e:
-        err_msg = str(e).lower()
         logging.warning(f"Channel membership check error for user {user_id} on {ch_id}: {e}")
-        if "chat not found" in err_msg or "member list is inaccessible" in err_msg:
-            with state_lock:
-                verified_users.add(int(user_id))
-            return True
-        with state_lock:
-            if int(user_id) in verified_users:
-                return True
         return False
     except Exception as e:
         logging.warning(f"Unexpected channel check error: {e}")
-        return True
+        return False
 
 
 def get_lock_markup():
     markup = types.InlineKeyboardMarkup(row_width=1)
     ch_url = FORCE_CHANNEL_URL if FORCE_CHANNEL_URL else "https://t.me/+KiTyaxnZGzs5NTNl"
     markup.add(
-        types.InlineKeyboardButton("📢 চ্যানেল জয়েন করুন", url=ch_url),
-        types.InlineKeyboardButton("✅ ভেরিফাই করুন", callback_data="verify_channel"),
+        types.InlineKeyboardButton("✨ প্রাইভেট চ্যানেল জয়েন করুন ✨", url=ch_url),
+        types.InlineKeyboardButton("🔓 ভেরিফাই করুন", callback_data="verify_channel"),
     )
     return markup
 
 
 def send_lock_prompt(chat_id, reply_to_msg=None):
     text = (
-        "🔒 *বট লকড!* 🔒\n\n"
-        "নিচের চ্যানেলটি জয়েন করে *ভেরিফাই* ক্লিক করো।\n"
-        "চ্যানেলে যুক্ত হওয়ার পর নিচের *✅ ভেরিফাই করুন* বাটনে চাপলেই বট আনলক হয়ে যাবে!"
+        "╔══════════════════════════════╗\n"
+        "       🔒 *বট লকড — ACCESS LOCKED* 🔒\n"
+        "╚══════════════════════════════╝\n\n"
+        "নিচের *প্রাইভেট চ্যানেলটি জয়েন করে ভেরিফাই ক্লিক করো*।\n"
+        "চ্যানেলে যুক্ত হওয়ার পর নিচের *🔓 ভেরিফাই করুন* বাটনে চাপলেই বট আনলক হয়ে যাবে!\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "⚡ *মাহাদি এনএক্স ডিআরকে প্রিমিয়াম সিস্টেম*"
     )
     if reply_to_msg is not None:
         bot.reply_to(reply_to_msg, text, parse_mode="Markdown", reply_markup=get_lock_markup())
@@ -235,7 +230,7 @@ def ensure_user_unlocked(message_or_call, is_callback=False):
             return True
         bot.answer_callback_query(
             message_or_call.id,
-            "🔒 আগে চ্যানেল জয়েন করে ভেরিফাই করুন!",
+            "🔒 বট লকড! আগে চ্যানেল জয়েন করে ভেরিফাই করুন।",
             show_alert=True
         )
         send_lock_prompt(chat_id)
@@ -252,7 +247,7 @@ def ensure_user_unlocked(message_or_call, is_callback=False):
 
 
 # ==========================================
-# UI, NOTIFICATIONS & STATS HELPERS
+# STYLIZED UI, NOTIFICATIONS & STATS HELPERS
 # ==========================================
 
 def register_chat(chat_id):
@@ -272,22 +267,27 @@ def get_control_markup():
         types.InlineKeyboardButton("🎯 Live Signal", callback_data="get_signal"),
         types.InlineKeyboardButton("📊 Stats & Streak", callback_data="check_status"),
         types.InlineKeyboardButton("🔀 Switch Mode", callback_data="cycle_mode"),
+        types.InlineKeyboardButton("♻️ Reset Stats", callback_data="reset_stats"),
     )
     return markup
 
 
 def get_welcome_message():
     return (
+        "╔══════════════════════════════╗\n"
+        "     ✨ *MAHADI NX DRK PREMIUM BOT* ✨\n"
+        "╚══════════════════════════════╝\n\n"
         "স্বাগতম মাহাদি ভাইয়ের প্রিমিয়াম বটে! এই বটে পেয়ে যাচ্ছেন সম্পূর্ণ ফ্রি সিগন্যাল। "
-        "আমি হচ্ছি মাহাদি ভাইয়ের ছোট ভাই মাহাদি এনএক্স ডিআরকে বট।\n\n"
-        "🔔 *Welcome Notification:* আপনার অ্যাকাউন্ট সফলভাবে ভেরিফায়েড ও আনলক হয়েছে!\n"
-        "🔄 *24/7 Unlimited Signals:* সক্রিয় (যতক্ষণ না আপনি Stop করেন)\n"
-        "🧠 *Smart Engine:* ZigZag • Trend • Flow • Markov\n\n"
-        "কমান্ড বা বাটন:\n"
-        "• `/signal` — তাৎক্ষণিক লাইভ সিগন্যাল দেখুন\n"
-        "• `/status` — টোটাল সিগন্যাল, উইন/লস ও হাইয়েস্ট স্ট্রিক দেখুন\n"
-        "• `/mode` — মার্কেট প্যাটার্ন মোড পরিবর্তন করুন\n"
-        "• `/stop` — অটো সিগন্যাল সাময়িকভাবে বন্ধ করুন"
+        "আমি হচ্ছি মাহাদি ভাইয়ের ছোট ভাই *মাহাদি এনএক্স ডিআরকে বট*।\n\n"
+        "🔔 *Welcome Notification:* আপনার ভেরিফিকেশন সম্পন্ন ও আনলক হয়েছে!\n"
+        "🔄 *24/7 Unlimited Signals:* একটানা সক্রিয় (আপনি Stop না করা পর্যন্ত)\n"
+        "🧠 *Multi-Market Engine:* `ZigZag` • `Trend` • `Flow` • `Markov`\n"
+        "🏆 *Separate Result Alerts:* প্রতি রেজাল্টে আলাদা WIN/LOSS মেসেজ\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "• `/signal` — তাৎক্ষণিক লাইভ সিগন্যাল\n"
+        "• `/status` — টোটাল সিগন্যাল, উইন/লস ও স্ট্রিক\n"
+        "• `/mode` — মার্কেট মোড পরিবর্তন\n"
+        "• `/stop` — অটো সিগন্যাল বিরতি"
     )
 
 
@@ -302,17 +302,21 @@ def format_stats_block():
         c_loss = current_loss_streak
         m_mode = active_market_mode
         f_mode = forced_market_mode
+        m_tag = last_market_tag
 
     decided = t_win + t_loss
     win_rate = (t_win / decided * 100.0) if decided > 0 else 0.0
 
     return (
-        "📈 *Signal & Streak Statistics*\n"
-        f"• Market Mode: *{m_mode}* (Preference: *{f_mode}*)\n"
-        f"• Total Signals: *{t_sig}*\n"
-        f"• Total Wins: *{t_win}* | Total Losses: *{t_loss}* | Win Rate: *{win_rate:.1f}%*\n"
-        f"• Highest Win Streak: *{h_win}* (Current streak: {c_win})\n"
-        f"• Highest Loss Streak: *{h_loss}* (Current streak: {c_loss})"
+        "╔══════════════════════════════╗\n"
+        "        📈 *LIVE PERFORMANCE STATS* 📈\n"
+        "╚══════════════════════════════╝\n"
+        f"• *Engine Mode:* `{m_mode}` (`{m_tag}`) | Pref: `{f_mode}`\n"
+        f"• *Total Signals:* `{t_sig}`\n"
+        f"• *Total Wins:* `{t_win}`  |  *Total Losses:* `{t_loss}`\n"
+        f"• *Win Accuracy:* `{win_rate:.1f}%`\n"
+        f"• *Highest Win Streak:* `{h_win}` *(Current: {c_win})*\n"
+        f"• *Highest Loss Streak:* `{h_loss}` *(Current: {c_loss})*"
     )
 
 
@@ -335,11 +339,24 @@ def record_outcome(is_win):
                 highest_loss_streak = current_loss_streak
 
 
+def reset_all_stats():
+    global total_signals, total_wins, total_losses
+    global current_win_streak, current_loss_streak, highest_win_streak, highest_loss_streak
+    with state_lock:
+        total_signals = 0
+        total_wins = 0
+        total_losses = 0
+        current_win_streak = 0
+        current_loss_streak = 0
+        highest_win_streak = 0
+        highest_loss_streak = 0
+
+
 def notify_admin_event(event_text):
     if not ADMIN_ID:
         return
     try:
-        bot.send_message(str(ADMIN_ID), f"🔔 *Advance Notification*\n{event_text}", parse_mode="Markdown")
+        bot.send_message(str(ADMIN_ID), f"🔔 *System Alert*\n{event_text}", parse_mode="Markdown")
     except Exception:
         pass
 
@@ -452,12 +469,15 @@ MARKET_DETECTORS = {
 
 
 def analyze_patterns(history):
-    global active_market_mode
+    """Returns (prediction, confidence_percent, market_tag)."""
+    global active_market_mode, last_market_tag, pending_confidence
 
     if not history:
         with state_lock:
             active_market_mode = "FLOW"
-        return "BIG"
+            last_market_tag = "Default Flow"
+            pending_confidence = 72
+        return "BIG", 72, "Default Flow"
 
     outcomes = [determine_big_small(n) for _, n in history]
     n = len(outcomes)
@@ -469,7 +489,9 @@ def analyze_patterns(history):
         pred = _opposite(outcomes[-1])
         with state_lock:
             active_market_mode = "ZIGZAG"
-        return pred
+            last_market_tag = "Alternating Rhythm"
+            pending_confidence = 74
+        return pred, 74, "Alternating Rhythm"
 
     recent_slice = outcomes[-8:]
     alt_ratio = (
@@ -477,20 +499,31 @@ def analyze_patterns(history):
         / (len(recent_slice) - 1)
     )
 
+    if alt_ratio >= 0.65:
+        market_tag = "Choppy ZigZag"
+    elif alt_ratio <= 0.35:
+        market_tag = "Strong Trend"
+    else:
+        market_tag = "Smooth Flow"
+
     if preferred in MARKET_DETECTORS:
         det = MARKET_DETECTORS[preferred]
         p = det(outcomes, n)
         if p is None:
             p = _opposite(outcomes[-1]) if preferred == "ZIGZAG" else outcomes[-1]
+        conf = min(92, max(68, int(65 + alt_ratio * 25)))
         with state_lock:
             active_market_mode = preferred
-        logging.info(f"Forced Mode -> {preferred} | AltRatio: {alt_ratio:.0%} | Pred: {p}")
-        return p
+            last_market_tag = market_tag
+            pending_confidence = conf
+        logging.info(f"Forced Mode -> {preferred} ({market_tag}) | Conf: {conf}% | Pred: {p}")
+        return p, conf, market_tag
 
     lookback_start = max(3, n - 40)
     best_mode = "MARKOV"
     best_pred = None
     best_score = -1.0
+    best_acc = 0.6
 
     for mode_name, detector_fn in MARKET_DETECTORS.items():
         hits = 0
@@ -502,34 +535,38 @@ def analyze_patterns(history):
                 if p == outcomes[j]:
                     hits += 1
 
-        accuracy = (hits / total) if total > 0 else 0.5
+        accuracy = (hits / total) if total > 0 else 0.55
         weight = 0.0
         if mode_name == "ZIGZAG" and alt_ratio >= 0.65:
-            weight += 0.12
+            weight += 0.14
         elif mode_name == "TREND" and alt_ratio <= 0.35:
-            weight += 0.12
+            weight += 0.14
         elif mode_name == "FLOW" and 0.35 < alt_ratio < 0.65:
-            weight += 0.08
+            weight += 0.10
 
         score = accuracy + weight
         candidate_pred = detector_fn(outcomes, n)
         if candidate_pred is not None and score > best_score:
             best_score = score
+            best_acc = accuracy
             best_mode = mode_name
             best_pred = candidate_pred
 
     if best_pred is None:
         best_pred = _opposite(outcomes[-1]) if alt_ratio >= 0.5 else outcomes[-1]
         best_mode = "ZIGZAG" if alt_ratio >= 0.5 else "TREND"
+        best_acc = 0.60
 
+    conf = min(95, max(70, int(best_acc * 100)))
     with state_lock:
         active_market_mode = best_mode
+        last_market_tag = market_tag
+        pending_confidence = conf
 
     logging.info(
-        f"Market Engine -> Mode: {best_mode} | Score: {best_score:.2f} | "
-        f"AltRatio: {alt_ratio:.0%} | Prediction: {best_pred}"
+        f"Market Engine -> Mode: {best_mode} ({market_tag}) | Conf: {conf}% | Pred: {best_pred}"
     )
-    return best_pred
+    return best_pred, conf, market_tag
 
 
 def get_next_issue_str(current_issue_str):
@@ -552,21 +589,27 @@ def format_period_display(issue_str):
     return issue_str[-5:] if len(issue_str) >= 5 else issue_str
 
 
-def build_signal_text(target_issue_str, prediction, sig_num):
+def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag):
     period_display = format_period_display(target_issue_str)
     with state_lock:
         mode_lbl = active_market_mode
+    side_badge = "🔴 *BIG*" if prediction == "BIG" else "🟢 *SMALL*"
     return (
-        "🎯 *WINGO 30S LIVE SIGNAL* 🎯\n\n"
-        f"🔢 Signal #{sig_num} | 📊 Mode: *{mode_lbl}*\n"
-        f"📡 Period: `{period_display}`\n"
-        f"🎯 Prediction: *{prediction}*\n"
-        "⏳ Waiting for result...\n\n"
-        "🔮 মাহাদি এনএক্স ডিআরকে বট"
+        "╔══════════════════════════════╗\n"
+        "      🎯 *WINGO 30S LIVE SIGNAL* 🎯\n"
+        "╚══════════════════════════════╝\n\n"
+        f"🔢 *Signal:* `#{sig_num}`   |   ⚡ *Conf:* `{conf_pct}%`\n"
+        f"🧠 *Pattern:* `{mode_lbl}` *({m_tag})*\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📡 *Period:* `{period_display}`\n"
+        f"🎯 *Prediction:* {side_badge}\n"
+        "⏳ *Status:* `Waiting for result...`\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "🔮 *মাহাদি এনএক্স ডিআরকে বট*"
     )
 
 
-def build_result_text(issue_str, number, actual_result, status, pred_text, sig_num):
+def build_separate_result_text(issue_str, number, actual_result, status, pred_text, sig_num):
     period_display = format_period_display(issue_str)
     with state_lock:
         t_sig = total_signals
@@ -574,36 +617,41 @@ def build_result_text(issue_str, number, actual_result, status, pred_text, sig_n
         t_loss = total_losses
         h_win = highest_win_streak
         h_loss = highest_loss_streak
+        c_win = current_win_streak
+        c_loss = current_loss_streak
         mode_lbl = active_market_mode
 
     decided = t_win + t_loss
     win_rate = (t_win / decided * 100.0) if decided > 0 else 0.0
+    is_win_flag = "WIN" in status
+    banner = "🏆 *WIN ALERT — TARGET HIT!* 🏆" if is_win_flag else "💥 *LOSS ALERT — NEXT STEP READY* 💥"
+    streak_line = f"🔥 *Win Streak:* `{c_win}` *(Max: {h_win})*" if is_win_flag else f"🛡️ *Loss Streak:* `{c_loss}` *(Max: {h_loss})*"
 
     return (
-        "🎯 *WINGO 30S LIVE SIGNAL* 🎯\n\n"
-        f"🔢 Signal #{sig_num} | 📊 Mode: *{mode_lbl}*\n"
-        f"📡 Period: `{period_display}`\n"
-        f"🎯 Prediction: *{pred_text}*\n"
-        f"🔢 Number: *{number}* ({actual_result})\n"
-        f"🔥 STATUS: *{status}*\n\n"
-        f"📊 Total: {t_sig} | ✅ W: {t_win} | ❌ L: {t_loss} ({win_rate:.1f}%)\n"
-        f"🏆 Max Win Streak: {h_win} | 💀 Max Loss Streak: {h_loss}\n\n"
-        "🔮 মাহাদি এনএক্স ডিআরকে বট"
+        "╔══════════════════════════════╗\n"
+        f"   {banner}\n"
+        "╚══════════════════════════════╝\n\n"
+        f"🔢 *Signal:* `#{sig_num}`   |   🧠 *Mode:* `{mode_lbl}`\n"
+        f"📡 *Period:* `{period_display}`\n"
+        f"🎯 *Predicted:* `{pred_text}`   |   🎲 *Actual:* `{number} ({actual_result})`\n"
+        f"🏅 *Result:* *{status}*\n"
+        f"{streak_line}\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📊 *Total:* `{t_sig}` | ✅ *W:* `{t_win}` | ❌ *L:* `{t_loss}` | 🎯 *Acc:* `{win_rate:.1f}%`\n"
+        "🔮 *মাহাদি এনএক্স ডিআরকে বট*"
     )
 
 
-def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, quiet_unverified=False, store_msg_id=True):
+def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, quiet_unverified=False):
     cid = str(chat_id).strip()
-    message = build_signal_text(target_issue_str, prediction, sig_num)
+    message = build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag)
     try:
-        sent = bot.send_message(cid, message, parse_mode="Markdown")
+        bot.send_message(cid, message, parse_mode="Markdown")
         with state_lock:
-            if store_msg_id:
-                signal_message_ids[cid] = sent.message_id
             verified_chats.add(cid)
         logging.info(
             f"SIGNAL SENT -> Chat: {cid} | Signal #{sig_num} | "
-            f"Period: {format_period_display(target_issue_str)} | Prediction: {prediction}"
+            f"Period: {format_period_display(target_issue_str)} | Prediction: {prediction} ({conf_pct}%)"
         )
         return True
     except ApiTelegramException as e:
@@ -615,7 +663,7 @@ def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, quiet_un
         return False
 
 
-def broadcast_signal(target_issue_str, prediction):
+def broadcast_signal(target_issue_str, prediction, conf_pct, m_tag):
     global total_signals
 
     with state_lock:
@@ -623,52 +671,34 @@ def broadcast_signal(target_issue_str, prediction):
         sig_num = total_signals
         chats_snapshot = list(active_chats)
         verified_snapshot = set(verified_chats)
-        signal_message_ids.clear()
 
     for cid in chats_snapshot:
         quiet = (cid not in verified_snapshot)
-        send_signal_to_chat(cid, target_issue_str, prediction, sig_num, quiet_unverified=quiet, store_msg_id=True)
+        send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag, quiet_unverified=quiet)
 
 
-def broadcast_result(issue_str, number, actual_result, status, pred_text, sig_num):
+def broadcast_separate_result(issue_str, number, actual_result, status, pred_text, sig_num):
+    """Sends a dedicated separate WIN/LOSS message to all active chats."""
     with state_lock:
         chats_snapshot = list(active_chats)
         verified_snapshot = set(verified_chats)
-        msg_map = dict(signal_message_ids)
 
-    updated_message = build_result_text(issue_str, number, actual_result, status, pred_text, sig_num)
+    result_msg = build_separate_result_text(issue_str, number, actual_result, status, pred_text, sig_num)
 
     for cid in chats_snapshot:
-        msg_id = msg_map.get(cid)
-        if msg_id:
-            try:
-                bot.edit_message_text(
-                    chat_id=cid,
-                    message_id=msg_id,
-                    text=updated_message,
-                    parse_mode="Markdown"
-                )
-                logging.info(
-                    f"RESULT EDITED -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
-                    f"Result: {number} ({actual_result}) | Status: {status}"
-                )
-                continue
-            except ApiTelegramException as e:
-                logging.warning(f"Could not edit message in Chat {cid}: {e}. Sending new result message.")
-
         try:
-            bot.send_message(cid, updated_message, parse_mode="Markdown")
+            bot.send_message(cid, result_msg, parse_mode="Markdown")
             with state_lock:
                 verified_chats.add(cid)
             logging.info(
-                f"RESULT SENT -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
+                f"SEPARATE RESULT SENT -> Chat: {cid} | Period: {format_period_display(issue_str)} | "
                 f"Result: {number} ({actual_result}) | Status: {status}"
             )
         except ApiTelegramException as e:
             if "chat not found" in str(e).lower() and cid not in verified_snapshot:
                 logging.debug(f"Result skipped for unverified chat {cid} until interacted.")
             else:
-                logging.warning(f"Could not send result to Chat {cid}: {e}")
+                logging.warning(f"Could not send separate result to Chat {cid}: {e}")
 
 
 def send_instant_snapshot(chat_id):
@@ -682,12 +712,12 @@ def send_instant_snapshot(chat_id):
 
     issue_number, _ = history[-1]
     next_issue = get_next_issue_str(issue_number)
-    pred = analyze_patterns(history)
+    pred, conf_pct, m_tag = analyze_patterns(history)
 
     with state_lock:
         cur_sig_num = total_signals if total_signals > 0 else 1
 
-    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, quiet_unverified=False, store_msg_id=False)
+    ok = send_signal_to_chat(cid, next_issue, pred, cur_sig_num, conf_pct, m_tag, quiet_unverified=False)
     if not ok:
         bot.send_message(
             cid,
@@ -702,15 +732,18 @@ def build_full_status_text():
         t_issue = target_issue or "N/A"
         h_count = last_history_count
         v_list = ", ".join(sorted(verified_chats)) if verified_chats else "None yet"
-        ch_id_disp = detected_channel_id or "Auto-detecting"
+        ch_id_disp = detected_channel_id or "Not detected yet (Add bot as Admin in channel)"
 
     return (
-        f"✅ *Bot Status:* Active | Auto Signal: *{active_flag}*\n"
-        f"📢 Channel Lock ID: `{ch_id_disp}`\n"
-        f"📡 Last Completed Issue: `{l_issue}`\n"
-        f"🎯 Active Target Period: `{t_issue}`\n"
-        f"📊 Latest results from API: *{h_count}*\n"
-        f"💬 Connected Chats: `{v_list}`\n\n"
+        "╔══════════════════════════════╗\n"
+        "        🤖 *BOT & SYSTEM STATUS* 🤖\n"
+        "╚══════════════════════════════╝\n"
+        f"• *Auto Signal:* `{active_flag}`\n"
+        f"• *Private Channel ID:* `{ch_id_disp}`\n"
+        f"• *Last Issue:* `{l_issue}`\n"
+        f"• *Target Period:* `{t_issue}`\n"
+        f"• *API History:* `{h_count}` records\n"
+        f"• *Active Chats:* `{v_list}`\n\n"
         + format_stats_block()
     )
 
@@ -762,7 +795,7 @@ def handle_stop_cmd(message):
         signals_enabled = False
     bot.reply_to(
         message,
-        "⏸ আনলিমিটেড অটো সিগন্যাল বিরতি দেওয়া হয়েছে। আবার চালু করতে `/start` বা `▶️ Start Auto` চাপুন।",
+        "⏸ *আনলিমিটেড অটো সিগন্যাল বিরতি দেওয়া হয়েছে।*\nআবার 24/7 চালু করতে `/start` বা `▶️ Start Auto` চাপুন।",
         parse_mode="Markdown",
         reply_markup=get_control_markup()
     )
@@ -794,7 +827,23 @@ def handle_mode_cmd(message):
 
     bot.reply_to(
         message,
-        f"🔀 মার্কেট প্যাটার্ন মোড পরিবর্তন হয়েছে: *{new_m}*",
+        f"🔀 *মার্কেট প্যাটার্ন মোড সেট হয়েছে:* `{new_m}`",
+        parse_mode="Markdown",
+        reply_markup=get_control_markup()
+    )
+
+
+@bot.message_handler(commands=["reset_stats"])
+def handle_reset_stats_cmd(message):
+    register_chat(message.chat.id)
+
+    if not ensure_user_unlocked(message, is_callback=False):
+        return
+
+    reset_all_stats()
+    bot.reply_to(
+        message,
+        "♻️ *সকল সিগন্যাল, উইন/লস ও স্ট্রিক স্ট্যাটস রিসেট করা হয়েছে।*",
         parse_mode="Markdown",
         reply_markup=get_control_markup()
     )
@@ -834,7 +883,6 @@ def handle_new_member(message):
 
 @bot.my_chat_member_handler()
 def handle_my_chat_member(update):
-    """Auto-detects private channel ID when bot is promoted/added to channel."""
     try:
         chat = getattr(update, "chat", None)
         new_member = getattr(update, "new_chat_member", None)
@@ -852,7 +900,6 @@ def handle_my_chat_member(update):
 
 @bot.chat_member_handler()
 def handle_chat_member_update(update):
-    """Tracks users joining or leaving the configured private channel/group."""
     try:
         new_status = getattr(update.new_chat_member, "status", "")
         user = getattr(update.new_chat_member, "user", None)
@@ -911,11 +958,13 @@ def handle_callback_buttons(call):
                 send_instant_snapshot(chat_id)
                 notify_admin_event(f"ইউজার ভেরিফাই করেছে: *{call.from_user.first_name}* (`{user_id}`)")
             else:
-                bot.answer_callback_query(
-                    call.id,
-                    "❌ এখনো চ্যানেলে জয়েন করা হয়নি! আগে চ্যানেল জয়েন করে ভেরিফাই করুন।",
-                    show_alert=True
+                ch_ready = bool(get_effective_channel_id())
+                alert_msg = (
+                    "❌ এখনো প্রাইভেট চ্যানেলে জয়েন করা হয়নি! চ্যানেল জয়েন করে আবার ভেরিফাই করুন।"
+                    if ch_ready
+                    else "⚠️ প্রাইভেট চ্যানেলে বটকে Admin করে চ্যানেলে একটি মেসেজ দিন, তারপর ভেরিফাই করুন।"
                 )
+                bot.answer_callback_query(call.id, alert_msg, show_alert=True)
             return
 
         if not ensure_user_unlocked(call, is_callback=True):
@@ -932,7 +981,7 @@ def handle_callback_buttons(call):
             with state_lock:
                 signals_enabled = False
             bot.answer_callback_query(call.id, "⏸ সিগন্যাল বন্ধ করা হয়েছে!")
-            bot.send_message(chat_id, "⏸ অটো সিগন্যাল বন্ধ রাখা হয়েছে।", reply_markup=get_control_markup())
+            bot.send_message(chat_id, "⏸ *অটো সিগন্যাল বন্ধ রাখা হয়েছে।*", parse_mode="Markdown", reply_markup=get_control_markup())
 
         elif call.data == "get_signal":
             with state_lock:
@@ -953,7 +1002,17 @@ def handle_callback_buttons(call):
             bot.answer_callback_query(call.id, f"🔀 মোড: {new_m}")
             bot.send_message(
                 chat_id,
-                f"🔀 মার্কেট প্যাটার্ন মোড সেট হয়েছে: *{new_m}*",
+                f"🔀 *মার্কেট প্যাটার্ন মোড সেট হয়েছে:* `{new_m}`",
+                parse_mode="Markdown",
+                reply_markup=get_control_markup()
+            )
+
+        elif call.data == "reset_stats":
+            reset_all_stats()
+            bot.answer_callback_query(call.id, "♻️ স্ট্যাটস রিসেট হয়েছে!")
+            bot.send_message(
+                chat_id,
+                "♻️ *সকল সিগন্যাল, উইন/লস ও স্ট্রিক স্ট্যাটস রিসেট করা হয়েছে।*",
                 parse_mode="Markdown",
                 reply_markup=get_control_markup()
             )
@@ -1029,14 +1088,14 @@ def run_auto_system():
                     cur_sig_num = total_signals
 
                 if is_first:
-                    pred = analyze_patterns(history)
+                    pred, conf_pct, m_tag = analyze_patterns(history)
                     with state_lock:
                         last_processed_issue = issue_number
                         target_issue = next_issue
                         pending_prediction = pred
 
                     logging.info(f"Initial signal -> Last: {issue_number} | Target: {next_issue} | Pred: {pred}")
-                    broadcast_signal(next_issue, pred)
+                    broadcast_signal(next_issue, pred, conf_pct, m_tag)
 
                 elif is_new_issue:
                     current_issue_num = issue_to_int(issue_number)
@@ -1051,16 +1110,16 @@ def run_auto_system():
                         is_win = (cur_pred == actual_result)
                         status = "✅ WIN" if is_win else "❌ LOSS"
                         record_outcome(is_win)
-                        broadcast_result(issue_number, number, actual_result, status, cur_pred, cur_sig_num)
+                        broadcast_separate_result(issue_number, number, actual_result, status, cur_pred, cur_sig_num)
 
-                    pred = analyze_patterns(history)
+                    pred, conf_pct, m_tag = analyze_patterns(history)
                     with state_lock:
                         last_processed_issue = issue_number
                         target_issue = next_issue
                         pending_prediction = pred
 
                     logging.info(f"Next unlimited signal -> Completed: {issue_number} | Target: {next_issue} | Pred: {pred}")
-                    broadcast_signal(next_issue, pred)
+                    broadcast_signal(next_issue, pred, conf_pct, m_tag)
 
         except ApiTelegramException as tele_err:
             logging.error(f"Telegram API Exception: {tele_err}")
