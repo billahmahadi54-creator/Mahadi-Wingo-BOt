@@ -14,6 +14,7 @@ from telebot.apihelper import ApiTelegramException
 BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 ADMIN_IDS = {5451749892}
+ADMIN_USERNAMES = {"nx_drk_onr"}
 GROUP_ID = "-1005451749892"
 
 # Secret admin slash command without spaces (PIN 22110 attached cleanly)
@@ -53,13 +54,19 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
 BOT_USERNAME_CACHE = None
 
 
-def is_admin_user(user_id):
-    if user_id is None:
+def is_admin_user(user):
+    if user is None:
         return False
+    uid = getattr(user, "id", None)
+    uname = (getattr(user, "username", None) or "").strip().lstrip("@").lower()
+    if uname and uname in ADMIN_USERNAMES:
+        return True
     try:
-        return int(user_id) in ADMIN_IDS or int(user_id) == int(ADMIN_ID)
+        if uid is not None and (int(uid) in ADMIN_IDS or int(uid) == int(ADMIN_ID)):
+            return True
     except (ValueError, TypeError):
-        return False
+        pass
+    return False
 
 
 def format_user_display_name(user):
@@ -68,7 +75,7 @@ def format_user_display_name(user):
         return "Member"
     first = (getattr(user, "first_name", None) or "").strip()
     last = (getattr(user, "last_name", None) or "").strip()
-    username = (getattr(user, "username", None) or "").strip()
+    username = (getattr(user, "username", None) or "").strip().lstrip("@")
 
     full_name = f"{first} {last}".strip()
     if full_name and username:
@@ -219,6 +226,9 @@ def register_user_identity(user):
     disp = format_user_display_name(user)
     with state_lock:
         user_display_names[uid] = disp
+        if is_admin_user(user):
+            verified_private_users.add(uid)
+            admin_signal_chats.add(str(uid))
         if uid not in user_coins:
             user_coins[uid] = 0
         if uid not in user_paid_wins:
@@ -392,10 +402,19 @@ def get_effective_channel_id():
     return cfg if cfg else None
 
 
-def is_private_user_verified(user_id):
-    uid = int(user_id)
-    if is_admin_user(uid):
-        return True
+def is_private_user_verified(user_obj_or_id):
+    if hasattr(user_obj_or_id, "id") or hasattr(user_obj_or_id, "username"):
+        if is_admin_user(user_obj_or_id):
+            return True
+        uid = int(user_obj_or_id.id)
+    else:
+        uid = int(user_obj_or_id)
+        try:
+            if int(uid) in ADMIN_IDS or int(uid) == int(ADMIN_ID):
+                return True
+        except (ValueError, TypeError):
+            pass
+
     if not ENABLE_PRIVATE_CHANNEL_LOCK:
         return True
 
@@ -441,11 +460,11 @@ def get_lock_markup():
 def send_lock_prompt(chat_id, user_name="Member", reply_to_msg=None):
     text = (
         "╔══════════════════════════════╗\n"
-        "       🔒 *বট লকড — CHANNEL LOCK* 🔒\n"
+        "     🔒 *NX DARK™ ACCESS VERIFY* 🔒\n"
         "╚══════════════════════════════╝\n\n"
-        f"স্বাগতম *{user_name}*!\n"
-        "নিচের *প্রাইভেট চ্যানেলটি জয়েন বা জয়েন রিকোয়েস্ট পাঠিয়ে ভেরিফাই ক্লিক করো*।\n"
-        "ভেরিফাই হলেই আপনার নামসহ ওয়েলকাম মেসেজ ও পেইড কয়েন সিস্টেম খুলবে।"
+        f"👋 স্বাগতম, *{user_name}*!\n"
+        "প্রিমিয়াম সিস্টেমে প্রবেশ করতে নিচের *প্রাইভেট চ্যানেলটি জয়েন বা জয়েন রিকোয়েস্ট পাঠিয়ে ভেরিফাই ক্লিক করুন*।\n\n"
+        "✨ ভেরিফাই সম্পন্ন হলেই আপনার নামসহ প্রফেশনাল ড্যাশবোর্ড আনলক হবে।"
     )
     if reply_to_msg is not None:
         bot.reply_to(reply_to_msg, text, parse_mode="Markdown", reply_markup=get_lock_markup())
@@ -462,7 +481,7 @@ def check_access_allowed(message_or_call, is_callback=False):
         chat_id = chat.id if chat else user_id
         if chat and chat.type in ("group", "supergroup", "channel"):
             return True
-        if is_private_user_verified(user_id):
+        if is_private_user_verified(user_obj):
             return True
         bot.answer_callback_query(
             message_or_call.id,
@@ -476,16 +495,15 @@ def check_access_allowed(message_or_call, is_callback=False):
         if msg.chat and msg.chat.type in ("group", "supergroup", "channel"):
             return True
         user_obj = msg.from_user
-        user_id = int(user_obj.id) if user_obj else int(msg.chat.id)
         register_user_identity(user_obj)
-        if is_private_user_verified(user_id):
+        if is_private_user_verified(user_obj):
             return True
         send_lock_prompt(msg.chat.id, user_name=format_user_display_name(user_obj), reply_to_msg=msg)
         return False
 
 
 # ==========================================
-# WELCOME, COINS, PAID PACKS & ADMIN UI
+# PROFESSIONAL WELCOME, COINS & ADMIN UI
 # ==========================================
 
 def build_welcome_message(user_id):
@@ -495,17 +513,22 @@ def build_welcome_message(user_id):
 
     return (
         "╔══════════════════════════════╗\n"
-        "      ✨ *WELCOME TO MAHADI NX DRK* ✨\n"
+        "    👑 *NX DARK™ PREMIUM PORTAL* 👑\n"
         "╚══════════════════════════════╝\n\n"
-        f"👋 স্বাগতম, *{name}*!\n"
-        "মাহাদি ভাইয়ের প্রিমিয়াম পেইড সিগন্যাল সিস্টেমে আপনাকে স্বাগতম।\n\n"
-        "📌 *গুরুত্বপূর্ণ তথ্য:*\n"
-        "• এই বটে কোনো ফ্রি সিগন্যাল নেই; *শুধুমাত্র পেইড সিগন্যাল* দেওয়া হয়।\n"
-        f"• *Your Coins:* `{coins}`  |  *Referrals:* `{ref_cnt}`\n"
+        f"🌟 *স্বাগতম, {name}!*\n"
+        "মাহাদি এনএক্স ডিআরকে প্রিমিয়াম পেইড সিগন্যাল সিস্টেমে আপনাকে আন্তরিক স্বাগতম।\n\n"
+        "📌 *গুরুত্বপূর্ণ তথ্য ও নিয়মাবলি:*\n"
+        "• এই বটে *কোনো ফ্রি সিগন্যাল নেই*; শুধুমাত্র *পেইড Guaranteed WIN সিগন্যাল* দেওয়া হয়।\n"
+        "• প্রতি সফল রেফারে পাবেন *+50 Coins* বোনাস।\n"
+        "• Guaranteed WIN প্যাকেজে *লস হলে ক্রেডিট কাটে না*; কেবল *WIN* হলেই ১ করে কমে।\n\n"
+        "💼 *আপনার অ্যাকাউন্ট সারসংক্ষেপ:*\n"
+        f"• *Coins Balance:* `{coins}`\n"
         f"• *Paid WIN Status:* {pack_status}\n"
+        f"• *Verified Referrals:* `{ref_cnt}`\n"
         f"• *Coin Rate:* `100 Coins = 10 Taka`\n"
-        f"• *Bkash number:* `{BKASH_NUMBER}`\n\n"
-        "নিচের মেনু থেকে *💳 Buy Coins* বা *💎 Paid WIN Packs* ব্যবহার করুন।"
+        f"• *Bkash Number:* `{BKASH_NUMBER}`\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "👇 নিচের মেনু থেকে *💳 Buy Coins* বা *💎 Paid WIN Packs* সিলেক্ট করুন।"
     )
 
 
@@ -524,8 +547,8 @@ def start_buy_coins_flow(chat_id, user_id):
         "╔══════════════════════════════╗\n"
         "          💳 *BUY COINS (BKASH)* 💳\n"
         "╚══════════════════════════════╝\n\n"
-        f"👤 *User:* `{name}`\n"
-        f"📱 *Bkash number:* `{BKASH_NUMBER}`\n"
+        f"👤 *Member:* `{name}`\n"
+        f"📱 *Bkash Number:* `{BKASH_NUMBER}`\n"
         f"💰 *Price Rate:* `100 Coins = 10 Taka`\n\n"
         "👉 *এন্টার অ্যামাউন্ট:* আপনি কত কয়েন নিতে চান, সেই অ্যামাউন্ট লিখে বটকে পাঠিয়ে দিন (যেমন: `100`, `200`, `500`)।"
     )
@@ -540,11 +563,11 @@ def build_paid_packs_text(user_id):
         "╔══════════════════════════════╗\n"
         "      💎 *PAID GUARANTEED WIN PACKS* 💎\n"
         "╚══════════════════════════════╝\n\n"
-        f"👤 *User:* `{name}`\n"
-        f"🪙 *Your Coins:* `{coins} Coins`\n"
+        f"👤 *Member:* `{name}`\n"
+        f"🪙 *Available Coins:* `{coins} Coins`\n"
         f"🏆 *Guaranteed WIN Left:* `{paid_wins}` (`{status_lbl}`)\n"
         f"💰 *Coin Rate:* `100 Coins = 10 Taka`\n"
-        f"📱 *Bkash number:* `{BKASH_NUMBER}`\n\n"
+        f"📱 *Bkash Number:* `{BKASH_NUMBER}`\n\n"
         "📦 *পেইড প্যাকেজসমূহ:*\n"
         "• *5 Guaranteed WIN Signals* → `50 Coins`\n"
         "• *10 Guaranteed WIN Signals* → `100 Coins`\n"
@@ -561,7 +584,7 @@ def build_wallet_and_refer_text(user_id):
         "╔══════════════════════════════╗\n"
         "      🔗 *REFER & EARN 50 COINS* 🔗\n"
         "╚══════════════════════════════╝\n\n"
-        f"👤 *User:* `{name}`\n"
+        f"👤 *Member:* `{name}`\n"
         f"🪙 *Your Balance:* `{coins} Coins`\n"
         f"💎 *Guaranteed WIN Left:* `{paid_wins}`\n"
         f"👥 *Verified Referrals:* `{ref_cnt}`\n\n"
@@ -592,7 +615,7 @@ def build_secret_admin_panel_text(admin_uid):
         f"• *Pending Coin Requests:* `{pending_cnt}`\n"
         f"• *Verified Users:* `{v_users}` | *Join Reqs:* `{j_reqs}`\n"
         f"• *Channel ID:* `{ch_id}`\n"
-        f"• *Bkash number:* `{BKASH_NUMBER}`\n\n"
+        f"• *Bkash Number:* `{BKASH_NUMBER}`\n\n"
         + format_stats_block()
     )
 
@@ -1107,18 +1130,20 @@ def _parse_referrer_from_start_text(text):
 
 @bot.message_handler(func=lambda msg: bool(msg.text) and msg.text.strip().lower().startswith("/admnmahadi"))
 def handle_secret_admin_entry(message):
-    """Spaceless secret admin command /admnmahadi22110 gated strictly to ADMIN_IDS."""
-    uid = message.from_user.id if message.from_user else None
-    if not is_admin_user(uid):
+    """Spaceless secret admin command /admnmahadi22110 gated to ADMIN_IDS or @NX_DRK_ONR."""
+    user_obj = message.from_user
+    if not is_admin_user(user_obj):
         return
 
-    register_user_identity(message.from_user)
+    register_user_identity(user_obj)
     cmd_entered = (message.text or "").strip().split()[0].lower()
     if cmd_entered != SECRET_ADMIN_COMMAND.lower():
         return
 
+    uid = int(user_obj.id)
     with state_lock:
         admin_signal_chats.add(str(message.chat.id).strip())
+        admin_signal_chats.add(str(uid))
 
     bot.reply_to(
         message,
@@ -1138,7 +1163,7 @@ def handle_start(message):
     if is_group:
         with state_lock:
             admin_signal_chats.add(str(message.chat.id).strip())
-        if is_admin_user(uid):
+        if is_admin_user(user_obj):
             bot.reply_to(
                 message,
                 f"👋 স্বাগতম অ্যাডমিন *{format_user_display_name(user_obj)}*! গ্রুপটি সিগন্যাল লিস্টে যুক্ত হয়েছে।",
@@ -1196,7 +1221,7 @@ def handle_coins_cmd(message):
     coins, paid_wins, ref_cnt, is_active = get_user_wallet(uid)
     bot.reply_to(
         message,
-        f"👤 *User:* `{get_user_name(uid)}`\n"
+        f"👤 *Member:* `{get_user_name(uid)}`\n"
         f"🪙 *Coins:* `{coins}`  |  💎 *Paid WIN Left:* `{paid_wins}` (`{'ACTIVE' if is_active and paid_wins > 0 else 'INACTIVE'}`)\n"
         f"👥 *Refers:* `{ref_cnt}`  |  💰 *Rate:* `100 Coins = 10 Taka`",
         parse_mode="Markdown",
@@ -1257,8 +1282,9 @@ def handle_text_and_menu(message):
     if message.chat and message.chat.type != "private":
         return
     txt = (message.text or "").strip()
-    uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
-    register_user_identity(message.from_user)
+    user_obj = message.from_user
+    uid = int(user_obj.id) if user_obj else int(message.chat.id)
+    register_user_identity(user_obj)
 
     menu_buttons = {
         "💳 Buy Coins",
@@ -1280,7 +1306,7 @@ def handle_text_and_menu(message):
             coins, paid_wins, ref_cnt, is_active = get_user_wallet(uid)
             bot.reply_to(
                 message,
-                f"👤 *User:* `{get_user_name(uid)}`\n"
+                f"👤 *Member:* `{get_user_name(uid)}`\n"
                 f"🪙 *Coins:* `{coins}`  |  💎 *Paid WIN Left:* `{paid_wins}` (`{'ACTIVE' if is_active and paid_wins > 0 else 'INACTIVE'}`)\n"
                 f"👥 *Refers:* `{ref_cnt}`  |  💰 *Rate:* `100 Coins = 10 Taka`",
                 parse_mode="Markdown",
@@ -1319,7 +1345,7 @@ def handle_text_and_menu(message):
             "🧾 *অর্ডার সামারি:*\n"
             f"• *Coins:* `{coins_amt}`\n"
             f"• *Total Price:* `{bdt_amt:.2f} Taka` (`100 Coins = 10 Taka`)\n"
-            f"• *Bkash number:* `{BKASH_NUMBER}`\n\n"
+            f"• *Bkash Number:* `{BKASH_NUMBER}`\n\n"
             "📸 এখন *আপনার টাকা পাঠানোর স্ক্রিনশটটি দিন*।",
             parse_mode="Markdown",
             reply_markup=get_user_reply_keyboard()
@@ -1348,12 +1374,13 @@ def handle_text_and_menu(message):
                 "sender_number": sender_num,
             }
             pending_coin_requests[req_id] = req_data
+            target_admins = set(ADMIN_IDS) | {int(ADMIN_ID)}
 
         bot.reply_to(
             message,
             "✅ *আপনার রিকোয়েস্টটি অ্যাডমিন প্যানেলে পাঠানো হয়েছে!*\n"
             f"• *Request ID:* `{req_id}`\n"
-            f"• *User:* `{u_disp}`\n"
+            f"• *Member:* `{u_disp}`\n"
             f"• *Coins:* `{req_data['coins']}`\n"
             f"• *Amount:* `{req_data['bdt']:.2f} Taka`\n"
             f"• *Number:* `{sender_num}`\n\n"
@@ -1365,12 +1392,12 @@ def handle_text_and_menu(message):
         caption = (
             "📥 *NEW COIN BUY REQUEST*\n"
             f"• *Req ID:* `{req_id}`\n"
-            f"• *User:* `{u_disp}` (`{uid}`)\n"
+            f"• *Member:* `{u_disp}` (`{uid}`)\n"
             f"• *Coins:* `{req_data['coins']}`\n"
             f"• *Price:* `{req_data['bdt']:.2f} Taka`\n"
             f"• *Sender Number:* `{sender_num}`"
         )
-        for aid in ADMIN_IDS:
+        for aid in target_admins:
             try:
                 if req_data.get("photo_file_id"):
                     bot.send_photo(
@@ -1461,7 +1488,7 @@ def _unlock_paid_win_pack(call, pack_key):
     bot.send_message(
         chat_id,
         "🎉 *Paid Guaranteed WIN Pack Activated!*\n"
-        f"• *User:* `{get_user_name(uid)}`\n"
+        f"• *Member:* `{get_user_name(uid)}`\n"
         f"• *Package:* `{pkg['title']}`\n"
         f"• *Spent Coins:* `{cost}`  |  *Remaining Coins:* `{new_bal}`\n"
         f"• *Guaranteed WIN Credits Left:* `{new_wins}`\n"
@@ -1474,15 +1501,16 @@ def _unlock_paid_win_pack(call, pack_key):
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback_buttons(call):
     global admin_signal_broadcast_enabled
-    user_id = int(call.from_user.id)
-    register_user_identity(call.from_user)
+    user_obj = call.from_user
+    user_id = int(user_obj.id)
+    register_user_identity(user_obj)
     chat = call.message.chat if call.message else None
     chat_id = chat.id if chat else user_id
 
     try:
         # Admin approve/reject coin requests
         if call.data and (call.data.startswith("adm_app_") or call.data.startswith("adm_rej_")):
-            if not is_admin_user(user_id):
+            if not is_admin_user(user_obj):
                 return
             is_approve = call.data.startswith("adm_app_")
             req_id = call.data.replace("adm_app_", "", 1) if is_approve else call.data.replace("adm_rej_", "", 1)
@@ -1507,7 +1535,7 @@ def handle_callback_buttons(call):
                     bot.send_message(
                         target_uid,
                         "🎉 *আপনার কয়েন রিকোয়েস্ট অ্যাপ্রুভ হয়েছে!*\n"
-                        f"• *User:* `{get_user_name(target_uid)}`\n"
+                        f"• *Member:* `{get_user_name(target_uid)}`\n"
                         f"• *Request ID:* `{req_id}`\n"
                         f"• *Added Coins:* `+{req_coins}`\n"
                         f"• *Current Balance:* `{new_bal} Coins`",
@@ -1533,7 +1561,7 @@ def handle_callback_buttons(call):
 
         # Admin-only secret panel actions (Signal ON/OFF, Force Signal, Pending Requests, etc.)
         if call.data and call.data.startswith("sec_"):
-            if not is_admin_user(user_id):
+            if not is_admin_user(user_obj):
                 return
             if call.data == "sec_pending_reqs":
                 bot.answer_callback_query(call.id, "📥 Loading pending requests...")
@@ -1542,6 +1570,7 @@ def handle_callback_buttons(call):
                 with state_lock:
                     admin_signal_broadcast_enabled = True
                     admin_signal_chats.add(str(chat_id).strip())
+                    admin_signal_chats.add(str(user_id))
                 bot.answer_callback_query(call.id, "🟢 Admin Signal Engine ON!")
                 bot.send_message(chat_id, build_secret_admin_panel_text(user_id), parse_mode="Markdown", reply_markup=get_secret_admin_markup())
             elif call.data == "sec_sig_off":
@@ -1564,7 +1593,7 @@ def handle_callback_buttons(call):
             return
 
         if call.data == "verify_channel":
-            if is_private_user_verified(user_id):
+            if is_private_user_verified(user_obj):
                 got_bonus = credit_referral_if_eligible(user_id)
                 bot.answer_callback_query(call.id, f"✅ স্বাগতম {get_user_name(user_id)}! ভেরিফিকেশন সফল।")
                 try:
