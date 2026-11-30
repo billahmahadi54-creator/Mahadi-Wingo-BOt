@@ -73,7 +73,7 @@ def is_admin_user(user):
 def format_user_display_name(user):
     """Generates a clean display name/username from Telegram user object automatically."""
     if not user:
-        return "Member"
+        return "বন্ধু"
     first = (getattr(user, "first_name", None) or "").strip()
     last = (getattr(user, "last_name", None) or "").strip()
     username = (getattr(user, "username", None) or "").strip().lstrip("@")
@@ -167,7 +167,7 @@ def start_self_keepalive():
 
 
 # ==========================================
-# GLOBAL STATE, WALLET, PAID SIGNALS & STATS
+# GLOBAL STATE, WALLET, GROUPS & TARGETS
 # ==========================================
 state_lock = threading.Lock()
 last_processed_issue = None
@@ -209,23 +209,56 @@ pending_referrer_of = {}     # {referred_user_id_int: referrer_user_id_int}
 rewarded_referrals = set()   # set of referred_user_id_int already rewarded
 user_refer_count = {}        # {referrer_user_id_int: int}
 
-# Step-by-step coin purchase flow:
-# step: "WAITING_AMOUNT" | "WAITING_SCREENSHOT" | "WAITING_NUMBER"
+# Step-by-step coin purchase flow
 coin_buy_sessions = {}       # {user_id_int: dict}
 pending_coin_requests = {}   # {req_id_str: dict}
 coin_req_counter = 0
 
-# Admin states for adding/removing -100 group chat IDs
-admin_waiting_group_id = set()  # set of admin user_ids awaiting -100 chat ID input
+# Admin interactive flows:
+# action: "ADD_GROUP" | "REMOVE_GROUP" | "SET_TARGET_GROUP" | "SET_TARGET_WINS"
+admin_input_sessions = {}    # {admin_uid: dict}
 
 # Admin-only signal broadcast control (NO free signal for normal users)
 admin_signal_broadcast_enabled = False
 managed_group_ids = []       # ordered list of "-100..." group/channel IDs
-admin_signal_chats = set()   # active signal target chats (groups + admins)
+admin_signal_chats = set()   # active admin/group signal target chats
+
+# Per-group target & session tracker:
+# {group_id_str: {
+#   "target_wins": int or None,
+#   "wins": int,
+#   "losses": int,
+#   "signals_sent": int,
+#   "active_signal_counted": bool,
+#   "current_loss_step": int,
+#   "max_loss_step": int,
+#   "status": "RUNNING" | "ACHIEVED" | "STOPPED"
+# }}
+group_target_sessions = {}
+
+
+def _ensure_group_session_locked(gid):
+    g = str(gid).strip()
+    if g not in group_target_sessions:
+        group_target_sessions[g] = {
+            "target_wins": None,
+            "wins": 0,
+            "losses": 0,
+            "signals_sent": 0,
+            "active_signal_counted": False,
+            "current_loss_step": 0,
+            "max_loss_step": 0,
+            "status": "RUNNING",
+        }
+    return group_target_sessions[g]
+
 
 if GROUP_ID and str(GROUP_ID).strip().startswith("-100"):
-    managed_group_ids.append(str(GROUP_ID).strip())
-    admin_signal_chats.add(str(GROUP_ID).strip())
+    _gid0 = str(GROUP_ID).strip()
+    managed_group_ids.append(_gid0)
+    admin_signal_chats.add(_gid0)
+    _ensure_group_session_locked(_gid0)
+
 for aid in ADMIN_IDS:
     admin_signal_chats.add(str(aid).strip())
 
@@ -314,8 +347,8 @@ def credit_referral_if_eligible(referred_user_id):
         try:
             bot.send_message(
                 int(referrer_id),
-                "🎉 *নতুন রেফার বোনাস যুক্ত হয়েছে!*\n"
-                f"• *Referred User:* `{ref_name}`\n"
+                "🎉 *দারুণ খবর! নতুন রেফার বোনাস যুক্ত হয়েছে!*\n"
+                f"• *Referred Friend:* `{ref_name}`\n"
                 f"• *Bonus:* `+{REFERRAL_REWARD_COINS} Coins`\n"
                 f"• *New Balance:* `{new_bal} Coins`",
                 parse_mode="Markdown",
@@ -390,20 +423,22 @@ def get_admin_request_markup(req_id):
 def get_secret_admin_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
-        types.InlineKeyboardButton("➕ Add Group ID (-100)", callback_data="sec_add_group"),
+        types.InlineKeyboardButton("➕ Add Group (-100)", callback_data="sec_add_group"),
+        types.InlineKeyboardButton("➖ Remove Group (-100)", callback_data="sec_rem_group"),
+        types.InlineKeyboardButton("🎯 Set Group Target WIN", callback_data="sec_set_target"),
+        types.InlineKeyboardButton("📊 Group Targets Status", callback_data="sec_grp_targets"),
         types.InlineKeyboardButton("📋 Group List", callback_data="sec_list_groups"),
+        types.InlineKeyboardButton("📥 Pending Requests", callback_data="sec_pending_reqs"),
         types.InlineKeyboardButton("🟢 Signal ON (Admin)", callback_data="sec_sig_on"),
         types.InlineKeyboardButton("🔴 Signal OFF (Admin)", callback_data="sec_sig_off"),
-        types.InlineKeyboardButton("📥 Pending Requests", callback_data="sec_pending_reqs"),
         types.InlineKeyboardButton("📡 Force Signal Now", callback_data="sec_force_sig"),
-        types.InlineKeyboardButton("🪙 +100 Coins (Admin)", callback_data="sec_add_100"),
         types.InlineKeyboardButton("♻️ Reset Stats", callback_data="sec_reset_stats"),
     )
     return markup
 
 
 def build_admin_support_message(user_id=None):
-    name_line = f"👤 *Member:* `{get_user_name(user_id)}`\n" if user_id else ""
+    name_line = f"👋 প্রিয় *{get_user_name(user_id)}*,\n" if user_id else "👋 প্রিয় বন্ধু,\n"
     return (
         "╔══════════════════════════════╗\n"
         "        🆘 *ADMIN SUPPORT CENTER* 🆘\n"
@@ -411,9 +446,9 @@ def build_admin_support_message(user_id=None):
         f"{name_line}"
         "যেকোনো সমস্যায় নিচে দেওয়া ইউজার নেমে *সমস্যাটির স্ক্রিনশট নিয়ে যোগাযোগ করুন*:\n\n"
         f"👉 *Support Username:* `{SUPPORT_USERNAME}`\n\n"
-        "📌 *দ্রুত সমাধানের টিপস:*\n"
+        "📌 *দ্রুত সমাধানের ফ্রেন্ডলি টিপস:*\n"
         "• পেমেন্ট বা কয়েন সংক্রান্ত বিষয়ে লেনদেনের স্ক্রিনশট ও নাম্বার পাঠান।\n"
-        "• অন্য যেকোনো সমস্যার স্পষ্ট স্ক্রিনশটসহ মেসেজ দিন।"
+        "• অন্য যেকোনো সমস্যার স্পষ্ট স্ক্রিনশটসহ মেসেজ দিন—আমরা আনন্দের সাথে সাহায্য করব।"
     )
 
 
@@ -496,14 +531,14 @@ def get_lock_markup():
     return markup
 
 
-def send_lock_prompt(chat_id, user_name="Member", reply_to_msg=None):
+def send_lock_prompt(chat_id, user_name="বন্ধু", reply_to_msg=None):
     text = (
         "╔══════════════════════════════╗\n"
         "     🔒 *NX DARK™ ACCESS VERIFY* 🔒\n"
         "╚══════════════════════════════╝\n\n"
-        f"👋 স্বাগতম, *{user_name}*!\n"
-        "প্রিমিয়াম সিস্টেমে প্রবেশ করতে নিচের *প্রাইভেট চ্যানেলটি জয়েন বা জয়েন রিকোয়েস্ট পাঠিয়ে ভেরিফাই ক্লিক করুন*।\n\n"
-        "✨ ভেরিফাই সম্পন্ন হলেই আপনার ৩ ধাপের ওয়েলকাম গাইড ও পেইড ড্যাশবোর্ড আনলক হবে।"
+        f"👋 হ্যালো *{user_name}*! কেমন আছেন?\n"
+        "আমাদের প্রিমিয়াম সিস্টেমে যুক্ত হতে নিচের *প্রাইভেট চ্যানেলটি জয়েন বা জয়েন রিকোয়েস্ট পাঠিয়ে ভেরিফাই ক্লিক করুন*।\n\n"
+        "✨ ভেরিফাই হলেই আপনার ৩ ধাপের ফ্রেন্ডলি ওয়েলকাম গাইড ও পেইড প্যানেল খুলে যাবে।"
     )
     if reply_to_msg is not None:
         bot.reply_to(reply_to_msg, text, parse_mode="Markdown", reply_markup=get_lock_markup())
@@ -542,7 +577,7 @@ def check_access_allowed(message_or_call, is_callback=False):
 
 
 # ==========================================
-# 3-PART WELCOME MESSAGES, COINS & ADMIN UI
+# 3-PART FRIENDLY WELCOME, COINS & ADMIN UI
 # ==========================================
 
 def send_three_part_welcome(chat_id, user_id, bonus_note=""):
@@ -550,39 +585,39 @@ def send_three_part_welcome(chat_id, user_id, bonus_note=""):
     coins, paid_wins, ref_cnt, is_active = get_user_wallet(user_id)
     pack_status = f"🟢 ACTIVE (`{paid_wins}` WIN left)" if is_active and paid_wins > 0 else "⚪ No Active Paid Pack"
 
-    # Message 1: Welcome Message with user's name/username
+    # 1st Message: Friendly Welcome Message with user's name/username
     msg_1 = (
         "╔══════════════════════════════╗\n"
-        "     🌟 *1/3 • WELCOME MESSAGE* 🌟\n"
+        "     🌟 *1/3 • WELCOME FRIEND* 🌟\n"
         "╚══════════════════════════════╝\n\n"
-        f"👋 স্বাগতম, *{name}*!{bonus_note}\n"
-        "মাহাদি এনএক্স ডিআরকে প্রিমিয়াম প্ল্যাটফর্মে আপনাকে আন্তরিক শুভেচ্ছা ও স্বাগতম।"
+        f"👋 আন্তরিক স্বাগতম, *{name}*!{bonus_note}\n"
+        "মাহাদি এনএক্স ডিআরকে প্রিমিয়াম পরিবারে আপনাকে পেয়ে আমরা অনেক খুশি।"
     )
 
-    # Message 2: Main Core System & Features
+    # 2nd Message: Core Paid System & Coin Info
     msg_2 = (
         "╔══════════════════════════════╗\n"
         "      💎 *2/3 • MAIN SYSTEM* 💎\n"
         "╚══════════════════════════════╝\n\n"
-        "📌 *মূল সিস্টেম ও নিয়মাবলি:*\n"
+        "📌 *মূল নিয়মাবলি ও কয়েন তথ্য:*\n"
         "• এই বটে *কোনো ফ্রি সিগন্যাল নেই*; শুধুমাত্র *পেইড Guaranteed WIN সিগন্যাল* দেওয়া হয়।\n"
         f"• *Coin Rate:* `100 Coins = 10 Taka`\n"
         f"• *Bkash Number:* `{BKASH_NUMBER}`\n"
         f"• *Refer Bonus:* প্রতি সফল রেফারে `+{REFERRAL_REWARD_COINS} Coins`\n\n"
-        "💼 *আপনার বর্তমান স্ট্যাটাস:*\n"
+        "💼 *আপনার অ্যাকাউন্ট:*\n"
         f"• *Coins:* `{coins}`  |  *Refers:* `{ref_cnt}`\n"
         f"• *Paid WIN Pack:* {pack_status}"
     )
 
-    # Message 3: Extra Value, Protection Rules & Support Guide
+    # 3rd Message: Loss Protection, Friendly Tips & Support
     msg_3 = (
         "╔══════════════════════════════╗\n"
-        "    🛡️ *3/3 • PRO RULES & HELP* 🛡️\n"
+        "    🛡️ *3/3 • PRO TIPS & HELP* 🛡️\n"
         "╚══════════════════════════════╝\n\n"
-        "✨ *অতিরিক্ত সুবিধা:*\n"
-        "• *Loss Protection:* Guaranteed WIN প্যাকেজে **লস হলে ক্রেডিট কাটে না**; কেবল **WIN** হলেই ১ করে কমে।\n"
-        "• *Instant Coin Buy:* `💳 Buy Coins` চেপে অ্যামাউন্ট, স্ক্রিনশট ও নাম্বার দিলে দ্রুত অ্যাডমিন যাচাই করে।\n"
-        f"• *Support:* কোনো সমস্যায় স্ক্রিনশট নিয়ে `{SUPPORT_USERNAME}`-এ যোগাযোগ করুন।"
+        "✨ *আপনার বাড়তি সুবিধা:*\n"
+        "• *Loss Protection:* Guaranteed WIN প্যাক নিলে **লস হলে ক্রেডিট কাটে না**; শুধু **WIN** হলেই ১ করে কমে।\n"
+        "• *Easy Buy:* `💳 Buy Coins` চাপুন, কয়েন অ্যামাউন্ট লিখুন, স্ক্রিনশট ও নাম্বার দিন।\n"
+        f"• *Friendly Support:* যেকোনো সমস্যায় স্ক্রিনশট নিয়ে `{SUPPORT_USERNAME}`-এ যোগাযোগ করুন।"
     )
 
     bot.send_message(chat_id, msg_1, parse_mode="Markdown", reply_markup=get_user_reply_keyboard())
@@ -605,10 +640,10 @@ def start_buy_coins_flow(chat_id, user_id):
         "╔══════════════════════════════╗\n"
         "          💳 *BUY COINS (BKASH)* 💳\n"
         "╚══════════════════════════════╝\n\n"
-        f"👤 *Member:* `{name}`\n"
+        f"👤 *Friend:* `{name}`\n"
         f"📱 *Bkash Number:* `{BKASH_NUMBER}`\n"
         f"💰 *Price Rate:* `100 Coins = 10 Taka`\n\n"
-        "👉 *এন্টার অ্যামাউন্ট:* আপনি কত কয়েন নিতে চান, সেই অ্যামাউন্ট লিখে বটকে পাঠিয়ে দিন (যেমন: `100`, `200`, `500`)।"
+        "👉 *এন্টার অ্যামাউন্ট:* আপনি কত কয়েন নিতে চান, সেই অ্যামাউন্ট লিখে পাঠিয়ে দিন (যেমন: `100`, `200`, `500`)।"
     )
     bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=get_user_reply_keyboard())
 
@@ -621,7 +656,7 @@ def build_paid_packs_text(user_id):
         "╔══════════════════════════════╗\n"
         "      💎 *PAID GUARANTEED WIN PACKS* 💎\n"
         "╚══════════════════════════════╝\n\n"
-        f"👤 *Member:* `{name}`\n"
+        f"👤 *Friend:* `{name}`\n"
         f"🪙 *Available Coins:* `{coins} Coins`\n"
         f"🏆 *Guaranteed WIN Left:* `{paid_wins}` (`{status_lbl}`)\n"
         f"💰 *Coin Rate:* `100 Coins = 10 Taka`\n"
@@ -642,13 +677,13 @@ def build_wallet_and_refer_text(user_id):
         "╔══════════════════════════════╗\n"
         "      🔗 *REFER & EARN 50 COINS* 🔗\n"
         "╚══════════════════════════════╝\n\n"
-        f"👤 *Member:* `{name}`\n"
+        f"👤 *Friend:* `{name}`\n"
         f"🪙 *Your Balance:* `{coins} Coins`\n"
         f"💎 *Guaranteed WIN Left:* `{paid_wins}`\n"
         f"👥 *Verified Referrals:* `{ref_cnt}`\n\n"
         "📌 *আপনার রেফার লিংক:*\n"
         f"`{link}`\n\n"
-        "• লিংকে ক্লিক করে নতুন ইউজার চ্যানেলে জয়েন বা রিকোয়েস্ট দিয়ে ভেরিফাই করলেই আপনি পাবেন *+50 Coins*!"
+        "• লিংকে ক্লিক করে নতুন বন্ধু চ্যানেলে জয়েন বা রিকোয়েস্ট দিয়ে ভেরিফাই করলেই আপনি পাবেন *+50 Coins*!"
     )
 
 
@@ -656,14 +691,46 @@ def build_group_list_text():
     with state_lock:
         grp_list = list(managed_group_ids)
     if not grp_list:
-        return "📭 বর্তমানে কোনো `-100` গ্রুপ চ্যাট আইডি যুক্ত করা হয়নি। *➕ Add Group ID (-100)* চাপুন।"
+        return "📭 বর্তমানে কোনো `-100` গ্রুপ চ্যাট আইডি যুক্ত নেই। *➕ Add Group (-100)* চাপুন।"
     lines = [
         "╔══════════════════════════════╗",
-        "      📋 *MANAGED SIGNAL GROUPS* 📋",
+        "      📋 *MANAGED GROUP IDS* 📋",
         "╚══════════════════════════════╝",
     ]
     for idx, gid in enumerate(grp_list, start=1):
         lines.append(f"{idx}. `{gid}`")
+    return "\n".join(lines)
+
+
+def build_group_targets_report_text():
+    with state_lock:
+        grp_list = list(managed_group_ids)
+        sessions_copy = {k: dict(v) for k, v in group_target_sessions.items()}
+
+    if not grp_list:
+        return "📭 কোনো গ্রুপ যুক্ত নেই। প্রথমে *➕ Add Group (-100)* দিয়ে গ্রুপ যুক্ত করুন।"
+
+    lines = [
+        "╔══════════════════════════════╗",
+        "     🎯 *GROUP TARGETS & STATS* 🎯",
+        "╚══════════════════════════════╝",
+    ]
+    for idx, gid in enumerate(grp_list, start=1):
+        s = sessions_copy.get(gid, {})
+        t_win = s.get("target_wins")
+        w_cnt = s.get("wins", 0)
+        l_cnt = s.get("losses", 0)
+        sig_cnt = s.get("signals_sent", 0)
+        max_step = s.get("max_loss_step", 0)
+        cur_step = s.get("current_loss_step", 0)
+        st = s.get("status", "RUNNING")
+        t_disp = f"{t_win} WIN" if t_win else "Not Set"
+        lines.append(
+            f"\n*Group {idx}:* `{gid}`\n"
+            f"• *Status:* `{st}` | *Target:* `{t_disp}`\n"
+            f"• *Signals:* `{sig_cnt}` | *WIN:* `{w_cnt}` | *LOSS:* `{l_cnt}`\n"
+            f"• *Under Step (Max Loss):* `{max_step}` *(Cur Step: {cur_step})*"
+        )
     return "\n".join(lines)
 
 
@@ -683,8 +750,8 @@ def build_secret_admin_panel_text(admin_uid):
         "       🕵️ *SECRET ADMIN PANEL* 🕵️\n"
         "╚══════════════════════════════╝\n\n"
         f"• *Admin:* `{admin_name}` (`{admin_uid}`)\n"
-        f"• *Admin Signal Engine:* `{'🟢 ON' if sig_on else '🔴 OFF'}`\n"
-        f"• *Managed Groups ({grp_cnt}):* {grp_preview}\n"
+        f"• *Signal Engine:* `{'🟢 ON' if sig_on else '🔴 OFF'}`\n"
+        f"• *Groups ({grp_cnt}):* {grp_preview}\n"
         f"• *Coins:* `{coins}` | *Paid WIN:* `{paid_wins}` | *Refers:* `{ref_cnt}`\n"
         f"• *Pending Coin Requests:* `{pending_cnt}`\n"
         f"• *Verified Users:* `{v_users}` | *Join Reqs:* `{j_reqs}`\n"
@@ -706,7 +773,7 @@ def send_pending_requests_to_admin(chat_id):
         caption = (
             "📥 *PENDING COIN REQUEST*\n"
             f"• *Req ID:* `{r['req_id']}`\n"
-            f"• *User:* `{r['user_name']}` (`{r['user_id']}`)\n"
+            f"• *Friend:* `{r['user_name']}` (`{r['user_id']}`)\n"
             f"• *Coins:* `{r['coins']}`\n"
             f"• *Price:* `{r['bdt']:.2f} Taka`\n"
             f"• *Sender Number:* `{r['sender_number']}`"
@@ -1039,17 +1106,23 @@ def format_period_display(issue_str):
     return issue_str[-5:] if len(issue_str) >= 5 else issue_str
 
 
-def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, paid_left=0):
+def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, paid_left=0, grp_progress=None):
     period_display = format_period_display(target_issue_str)
     with state_lock:
         mode_lbl = active_market_mode
     side_badge = "🔴 *BIG*" if prediction == "BIG" else "🟢 *SMALL*"
-    paid_line = f"💎 *Paid WIN Left:* `{paid_left}`\n" if paid_left > 0 else "👑 *Admin Signal*\n"
+    if paid_left > 0:
+        header_badge = f"💎 *Paid WIN Left:* `{paid_left}`\n"
+    elif grp_progress:
+        header_badge = f"🎯 *Group Target:* `{grp_progress}`\n"
+    else:
+        header_badge = "👑 *Admin Signal*\n"
+
     return (
         "╔══════════════════════════════╗\n"
         "      🎯 *WINGO 30S PAID SIGNAL* 🎯\n"
         "╚══════════════════════════════╝\n\n"
-        f"{paid_line}"
+        f"{header_badge}"
         f"🔢 *Signal:* `#{sig_num}`   |   ⚡ *Conf:* `{conf_pct}%`\n"
         f"🧠 *Pattern:* `{mode_lbl}` *({m_tag})*\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1075,6 +1148,30 @@ def build_short_result_text(issue_str, is_win):
         return f"❌ *LOSS* | Period `{period_display}` | Loss `#{l_cnt}` | Streak `{c_loss}`"
 
 
+def build_group_target_completed_report(gid, session_snap):
+    t_win = session_snap.get("target_wins", 0)
+    w_cnt = session_snap.get("wins", 0)
+    l_cnt = session_snap.get("losses", 0)
+    sig_cnt = session_snap.get("signals_sent", 0)
+    max_step = session_snap.get("max_loss_step", 0)
+
+    return (
+        "╔══════════════════════════════╗\n"
+        "   🏆 *TARGET ACHIEVED — SESSION DONE* 🏆\n"
+        "╚══════════════════════════════╝\n\n"
+        f"📌 *Group ID:* `{gid}`\n"
+        f"🎯 *Target WIN:* `{t_win}`\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📡 *Total Signals:* `{sig_cnt}`\n"
+        f"✅ *Total Wins:* `{w_cnt}`\n"
+        f"❌ *Total Losses:* `{l_cnt}`\n"
+        "🏁 *Result:* *TARGET ACHIEVED — BOT STOPPED FOR GROUP*\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🛡️ *Under Step (Sure Profit):* `{max_step}` Loss Step\n"
+        "✨ নির্ধারিত টার্গেট WIN পূর্ণ হওয়ায় এই গ্রুপে সিগন্যাল অটো বন্ধ করা হয়েছে।"
+    )
+
+
 def _safe_send_message(cid, text, reply_markup=None):
     try:
         bot.send_message(cid, text, parse_mode="Markdown", reply_markup=reply_markup)
@@ -1089,21 +1186,54 @@ def _safe_send_message(cid, text, reply_markup=None):
         return False
 
 
-def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, paid_left=0):
+def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, paid_left=0, grp_progress=None):
     cid = str(chat_id).strip()
-    message = build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, paid_left=paid_left)
+    message = build_signal_text(
+        target_issue_str, prediction, sig_num, conf_pct, m_tag,
+        paid_left=paid_left, grp_progress=grp_progress
+    )
     return _safe_send_message(cid, message)
 
 
-def _get_all_signal_targets_locked():
-    targets = set(admin_signal_chats) | set(managed_group_ids)
-    return list(targets)
+def _get_active_groups_locked():
+    active_grps = []
+    for gid in managed_group_ids:
+        s = _ensure_group_session_locked(gid)
+        if s.get("status", "RUNNING") == "RUNNING":
+            active_grps.append(gid)
+    return active_grps
+
+
+def send_instant_signal_to_group(gid, force_count=True):
+    g = str(gid).strip()
+    history = fetch_history()
+    if not history:
+        _safe_send_message(g, "⚠️ API থেকে এখন ডেটা পাওয়া যাচ্ছে না, একটু পর আবার চেষ্টা করুন।")
+        return False
+
+    issue_number, _ = history[-1]
+    next_issue = get_next_issue_str(issue_number)
+    pred, conf_pct, m_tag = analyze_patterns(history)
+
+    with state_lock:
+        s = _ensure_group_session_locked(g)
+        if s.get("status") != "RUNNING":
+            return False
+        if force_count:
+            s["signals_sent"] = s.get("signals_sent", 0) + 1
+            s["active_signal_counted"] = True
+        sig_num = max(1, s.get("signals_sent", 1))
+        t_win = s.get("target_wins")
+        w_cnt = s.get("wins", 0)
+        prog = f"{w_cnt}/{t_win} WIN" if t_win else None
+
+    return send_signal_to_chat(g, next_issue, pred, sig_num, conf_pct, m_tag, paid_left=0, grp_progress=prog)
 
 
 def broadcast_paid_and_admin_signals(target_issue_str, prediction, conf_pct, m_tag):
     """
     Sends signals ONLY when admin enabled signal engine, and ONLY to:
-    1) Managed -100 group IDs & admin signal chats, and
+    1) RUNNING managed -100 groups & admin chats, and
     2) Users who have an ACTIVE paid Guaranteed WIN pack.
     Zero free signals are sent to non-paying users.
     """
@@ -1111,19 +1241,35 @@ def broadcast_paid_and_admin_signals(target_issue_str, prediction, conf_pct, m_t
     with state_lock:
         if not admin_signal_broadcast_enabled:
             return
-        total_signals += 1
-        sig_num = total_signals
-        adm_targets = _get_all_signal_targets_locked()
+        active_grps = _get_active_groups_locked()
+        admin_only_chats = [c for c in admin_signal_chats if not str(c).startswith("-100")]
         paid_users = [
             uid for uid, act in user_paid_active.items()
             if act and user_paid_wins.get(uid, 0) > 0 and uid in verified_private_users
         ]
+        if not active_grps and not admin_only_chats and not paid_users:
+            return
+        total_signals += 1
+        sig_num = total_signals
 
-    for cid in adm_targets:
+        grp_payload = []
+        for gid in active_grps:
+            s = _ensure_group_session_locked(gid)
+            s["signals_sent"] = s.get("signals_sent", 0) + 1
+            s["active_signal_counted"] = True
+            t_win = s.get("target_wins")
+            w_cnt = s.get("wins", 0)
+            prog = f"{w_cnt}/{t_win} WIN" if t_win else None
+            grp_payload.append((gid, s["signals_sent"], prog))
+
+    for gid, g_sig_num, prog in grp_payload:
+        send_signal_to_chat(gid, target_issue_str, prediction, g_sig_num, conf_pct, m_tag, paid_left=0, grp_progress=prog)
+
+    for cid in admin_only_chats:
         send_signal_to_chat(cid, target_issue_str, prediction, sig_num, conf_pct, m_tag, paid_left=0)
 
     for uid in paid_users:
-        if str(uid) in adm_targets:
+        if str(uid) in admin_only_chats:
             continue
         _, rem_wins, _, act = get_user_wallet(uid)
         if act and rem_wins > 0:
@@ -1131,22 +1277,57 @@ def broadcast_paid_and_admin_signals(target_issue_str, prediction, conf_pct, m_t
 
 
 def broadcast_results_for_active_recipients(issue_str, is_win):
+    completed_reports = []
     with state_lock:
         if not admin_signal_broadcast_enabled:
             return
-        adm_targets = _get_all_signal_targets_locked()
+        active_grps = _get_active_groups_locked()
+        admin_only_chats = [c for c in admin_signal_chats if not str(c).startswith("-100")]
         paid_users = [
             uid for uid, act in user_paid_active.items()
             if act and user_paid_wins.get(uid, 0) > 0 and uid in verified_private_users
         ]
 
+        grp_updates = []
+        for gid in active_grps:
+            s = _ensure_group_session_locked(gid)
+            if not s.get("active_signal_counted", False):
+                continue
+            s["active_signal_counted"] = False
+            if is_win:
+                s["wins"] = s.get("wins", 0) + 1
+                s["current_loss_step"] = 0
+            else:
+                s["losses"] = s.get("losses", 0) + 1
+                next_step = s.get("current_loss_step", 0) + 1
+                s["current_loss_step"] = next_step
+                if next_step > s.get("max_loss_step", 0):
+                    s["max_loss_step"] = next_step
+
+            t_win = s.get("target_wins")
+            reached = bool(t_win is not None and int(t_win) > 0 and s["wins"] >= int(t_win))
+            if reached:
+                s["status"] = "ACHIEVED"
+                snap = dict(s)
+                completed_reports.append((gid, snap))
+            grp_updates.append((gid, reached))
+
     short_msg = build_short_result_text(issue_str, is_win)
 
-    for cid in adm_targets:
+    for gid, _ in grp_updates:
+        _safe_send_message(gid, short_msg)
+
+    for gid, snap in completed_reports:
+        rep_text = build_group_target_completed_report(gid, snap)
+        _safe_send_message(gid, rep_text)
+        for aid in ADMIN_IDS:
+            _safe_send_message(str(aid), rep_text)
+
+    for cid in admin_only_chats:
         _safe_send_message(cid, short_msg)
 
     for uid in paid_users:
-        if str(uid) in adm_targets:
+        if str(uid) in admin_only_chats:
             continue
         _safe_send_message(uid, short_msg)
         had_tier, deducted_now, rem_left, just_finished = settle_paid_win_for_user(uid, is_win)
@@ -1216,7 +1397,7 @@ def handle_secret_admin_entry(message):
 
     uid = int(user_obj.id)
     with state_lock:
-        admin_waiting_group_id.discard(uid)
+        admin_input_sessions.pop(uid, None)
         admin_signal_chats.add(str(uid))
 
     bot.reply_to(
@@ -1241,6 +1422,7 @@ def handle_start(message):
                 if cid_str not in managed_group_ids:
                     managed_group_ids.append(cid_str)
                 admin_signal_chats.add(cid_str)
+                _ensure_group_session_locked(cid_str)
         if is_admin_user(user_obj):
             bot.reply_to(
                 message,
@@ -1261,7 +1443,7 @@ def handle_start(message):
         return
 
     got_bonus = credit_referral_if_eligible(uid) if user_obj else False
-    bonus_note = "\n🎁 *রেফারারকে +50 Coins বোনাস পাঠানো হয়েছে!*" if got_bonus else ""
+    bonus_note = "\n🎁 *রেফারার বন্ধুকে +50 Coins বোনাস পাঠানো হয়েছে!*" if got_bonus else ""
     send_three_part_welcome(message.chat.id, uid, bonus_note=bonus_note)
 
 
@@ -1303,7 +1485,7 @@ def handle_coins_cmd(message):
     coins, paid_wins, ref_cnt, is_active = get_user_wallet(uid)
     bot.reply_to(
         message,
-        f"👤 *Member:* `{get_user_name(uid)}`\n"
+        f"👤 *Friend:* `{get_user_name(uid)}`\n"
         f"🪙 *Coins:* `{coins}`  |  💎 *Paid WIN Left:* `{paid_wins}` (`{'ACTIVE' if is_active and paid_wins > 0 else 'INACTIVE'}`)\n"
         f"👥 *Refers:* `{ref_cnt}`  |  💰 *Rate:* `100 Coins = 10 Taka`",
         parse_mode="Markdown",
@@ -1352,7 +1534,7 @@ def handle_photo_for_coin_buy(message):
 
     bot.reply_to(
         message,
-        "✅ *স্ক্রিনশট গ্রহণ করা হয়েছে!*\n\n"
+        "✅ *স্ক্রিনশট সুন্দরভাবে গ্রহণ করা হয়েছে!*\n\n"
         "👉 এখন *আপনার নাম্বারটি দিন* (যে নাম্বার থেকে টাকা পাঠিয়েছেন বা যোগাযোগ নাম্বার)।",
         parse_mode="Markdown",
         reply_markup=get_user_reply_keyboard()
@@ -1361,6 +1543,7 @@ def handle_photo_for_coin_buy(message):
 
 @bot.message_handler(func=lambda msg: bool(msg.text), content_types=["text"])
 def handle_text_and_menu(message):
+    global admin_signal_broadcast_enabled
     if message.chat and message.chat.type != "private":
         return
     txt = (message.text or "").strip()
@@ -1368,43 +1551,148 @@ def handle_text_and_menu(message):
     uid = int(user_obj.id) if user_obj else int(message.chat.id)
     register_user_identity(user_obj)
 
-    # Admin adding -100 group chat ID
+    # Admin interactive flows: ADD_GROUP, REMOVE_GROUP, SET_TARGET_GROUP, SET_TARGET_WINS
     if is_admin_user(user_obj):
         with state_lock:
-            waiting_grp = uid in admin_waiting_group_id
-        if waiting_grp:
-            cand = txt.strip()
-            if not cand.startswith("-100") or not cand[4:].isdigit():
+            adm_sess = admin_input_sessions.get(uid)
+
+        if adm_sess:
+            act = adm_sess.get("action")
+
+            if act == "ADD_GROUP":
+                cand = txt.strip()
+                if not cand.startswith("-100") or not cand[4:].isdigit():
+                    bot.reply_to(
+                        message,
+                        "⚠️ সঠিক গ্রুপ/চ্যাট আইডি দিন যা `-100` দিয়ে শুরু হয় (যেমন: `-1001234567890`)।",
+                        parse_mode="Markdown"
+                    )
+                    return
+                with state_lock:
+                    admin_input_sessions.pop(uid, None)
+                    if cand not in managed_group_ids:
+                        managed_group_ids.append(cand)
+                    admin_signal_chats.add(cand)
+                    _ensure_group_session_locked(cand)
+                    admin_signal_broadcast_enabled = True
+
                 bot.reply_to(
                     message,
-                    "⚠️ অনুগ্রহ করে সঠিক গ্রুপ/চ্যাট আইডি দিন যা `-100` দিয়ে শুরু হয় (যেমন: `-1001234567890`)।",
+                    f"✅ *গ্রুপ যুক্ত হয়েছে এবং সিগন্যাল চালু হয়েছে!*\n"
+                    f"• *Group ID:* `{cand}`\n"
+                    f"• *Signal Engine:* `🟢 ON`",
+                    parse_mode="Markdown",
+                    reply_markup=get_secret_admin_markup()
+                )
+                _safe_send_message(
+                    cand,
+                    "╔══════════════════════════════╗\n"
+                    "    🎉 *NX DARK™ GROUP CONNECTED* 🎉\n"
+                    "╚══════════════════════════════╝\n\n"
+                    f"এই গ্রুপ (`{cand}`) সফলভাবে যুক্ত হয়েছে! সিগন্যাল সিস্টেম এক্টিভ।"
+                )
+                send_instant_signal_to_group(cand, force_count=True)
+                return
+
+            if act == "REMOVE_GROUP":
+                cand = txt.strip()
+                with state_lock:
+                    admin_input_sessions.pop(uid, None)
+                    existed = cand in managed_group_ids
+                    if cand in managed_group_ids:
+                        managed_group_ids.remove(cand)
+                    admin_signal_chats.discard(cand)
+                    group_target_sessions.pop(cand, None)
+
+                if existed:
+                    bot.reply_to(
+                        message,
+                        f"🗑️ *গ্রুপ রিমুভ করা হয়েছে!* (`{cand}`)",
+                        parse_mode="Markdown",
+                        reply_markup=get_secret_admin_markup()
+                    )
+                else:
+                    bot.reply_to(
+                        message,
+                        f"⚠️ লিস্টে `{cand}` গ্রুপ আইডি পাওয়া যায়নি।",
+                        parse_mode="Markdown",
+                        reply_markup=get_secret_admin_markup()
+                    )
+                return
+
+            if act == "SET_TARGET_GROUP":
+                cand = txt.strip()
+                if not cand.startswith("-100") or not cand[4:].isdigit():
+                    bot.reply_to(
+                        message,
+                        "⚠️ অনুগ্রহ করে সঠিক `-100` গ্রুপ চ্যাট আইডি দিন (যেমন: `-1001234567890`)।",
+                        parse_mode="Markdown"
+                    )
+                    return
+                with state_lock:
+                    if cand not in managed_group_ids:
+                        managed_group_ids.append(cand)
+                    admin_signal_chats.add(cand)
+                    _ensure_group_session_locked(cand)
+                    admin_input_sessions[uid] = {"action": "SET_TARGET_WINS", "gid": cand}
+
+                bot.reply_to(
+                    message,
+                    f"🎯 *Group:* `{cand}`\n\n"
+                    "এখন এই গ্রুপের জন্য কতগুলো **WIN** টার্গেট সেট করতে চান, সেই সংখ্যাটি লিখুন (যেমন: `5` বা `10`)।",
                     parse_mode="Markdown"
                 )
                 return
 
-            with state_lock:
-                admin_waiting_group_id.discard(uid)
-                if cand not in managed_group_ids:
-                    managed_group_ids.append(cand)
-                admin_signal_chats.add(cand)
-                admin_signal_broadcast_enabled = True
+            if act == "SET_TARGET_WINS":
+                cleaned = txt.replace(",", "").strip()
+                if not cleaned.isdigit() or int(cleaned) <= 0:
+                    bot.reply_to(
+                        message,
+                        "⚠️ অনুগ্রহ করে `1` বা তার বেশি একটি সঠিক WIN টার্গেট সংখ্যা লিখুন (যেমন: `5`)।",
+                        parse_mode="Markdown"
+                    )
+                    return
 
-            bot.reply_to(
-                message,
-                f"✅ *গ্রুপ চ্যাট আইডি যুক্ত হয়েছে এবং সিগন্যাল চালু করা হয়েছে!*\n"
-                f"• *Group Chat ID:* `{cand}`\n"
-                f"• *Signal Engine:* `🟢 ON`",
-                parse_mode="Markdown",
-                reply_markup=get_secret_admin_markup()
-            )
-            _safe_send_message(
-                cand,
-                "╔══════════════════════════════╗\n"
-                "    👑 *NX DARK™ GROUP SIGNAL ACTIVE* 👑\n"
-                "╚══════════════════════════════╝\n\n"
-                f"এই গ্রুপ (`{cand}`) সিগন্যাল সিস্টেমে যুক্ত হয়েছে। Live WinGo 30S সিগন্যাল এখানে আসবে।"
-            )
-            return
+                target_w = int(cleaned)
+                gid = adm_sess.get("gid")
+                with state_lock:
+                    admin_input_sessions.pop(uid, None)
+                    if gid not in managed_group_ids:
+                        managed_group_ids.append(gid)
+                    admin_signal_chats.add(gid)
+                    group_target_sessions[gid] = {
+                        "target_wins": target_w,
+                        "wins": 0,
+                        "losses": 0,
+                        "signals_sent": 0,
+                        "active_signal_counted": False,
+                        "current_loss_step": 0,
+                        "max_loss_step": 0,
+                        "status": "RUNNING",
+                    }
+                    admin_signal_broadcast_enabled = True
+
+                bot.reply_to(
+                    message,
+                    f"🚀 *টার্গেট সেট হয়েছে এবং সাথে সাথে সিগন্যাল শুরু হয়েছে!*\n"
+                    f"• *Group ID:* `{gid}`\n"
+                    f"• *Target WIN:* `{target_w}`\n"
+                    f"• *Status:* `RUNNING (0/{target_w} WIN)`",
+                    parse_mode="Markdown",
+                    reply_markup=get_secret_admin_markup()
+                )
+                _safe_send_message(
+                    gid,
+                    "╔══════════════════════════════╗\n"
+                    "     🎯 *NEW TARGET STARTED!* 🎯\n"
+                    "╚══════════════════════════════╝\n\n"
+                    f"• *Group:* `{gid}`\n"
+                    f"• *Target WIN:* `{target_w}`\n"
+                    "• টার্গেট WIN পূর্ণ হলেই সিগন্যাল অটো বন্ধ হয়ে ফুল রিপোর্ট আসবে!"
+                )
+                send_instant_signal_to_group(gid, force_count=True)
+                return
 
     menu_buttons = {
         "💳 Buy Coins",
@@ -1427,7 +1715,7 @@ def handle_text_and_menu(message):
             coins, paid_wins, ref_cnt, is_active = get_user_wallet(uid)
             bot.reply_to(
                 message,
-                f"👤 *Member:* `{get_user_name(uid)}`\n"
+                f"👤 *Friend:* `{get_user_name(uid)}`\n"
                 f"🪙 *Coins:* `{coins}`  |  💎 *Paid WIN Left:* `{paid_wins}` (`{'ACTIVE' if is_active and paid_wins > 0 else 'INACTIVE'}`)\n"
                 f"👥 *Refers:* `{ref_cnt}`  |  💰 *Rate:* `100 Coins = 10 Taka`",
                 parse_mode="Markdown",
@@ -1508,11 +1796,11 @@ def handle_text_and_menu(message):
             message,
             "✅ *আপনার রিকোয়েস্টটি অ্যাডমিন প্যানেলে পাঠানো হয়েছে!*\n"
             f"• *Request ID:* `{req_id}`\n"
-            f"• *Member:* `{u_disp}`\n"
+            f"• *Friend:* `{u_disp}`\n"
             f"• *Coins:* `{req_data['coins']}`\n"
             f"• *Amount:* `{req_data['bdt']:.2f} Taka`\n"
             f"• *Number:* `{sender_num}`\n\n"
-            "অ্যাডমিন যাচাই করে কয়েন অ্যাড করে দেবেন।",
+            "অ্যাডমিন যাচাই করে দ্রুত কয়েন অ্যাড করে দেবেন।",
             parse_mode="Markdown",
             reply_markup=get_user_reply_keyboard()
         )
@@ -1520,7 +1808,7 @@ def handle_text_and_menu(message):
         caption = (
             "📥 *NEW COIN BUY REQUEST*\n"
             f"• *Req ID:* `{req_id}`\n"
-            f"• *Member:* `{u_disp}` (`{uid}`)\n"
+            f"• *Friend:* `{u_disp}` (`{uid}`)\n"
             f"• *Coins:* `{req_data['coins']}`\n"
             f"• *Price:* `{req_data['bdt']:.2f} Taka`\n"
             f"• *Sender Number:* `{sender_num}`"
@@ -1616,7 +1904,7 @@ def _unlock_paid_win_pack(call, pack_key):
     bot.send_message(
         chat_id,
         "🎉 *Paid Guaranteed WIN Pack Activated!*\n"
-        f"• *Member:* `{get_user_name(uid)}`\n"
+        f"• *Friend:* `{get_user_name(uid)}`\n"
         f"• *Package:* `{pkg['title']}`\n"
         f"• *Spent Coins:* `{cost}`  |  *Remaining Coins:* `{new_bal}`\n"
         f"• *Guaranteed WIN Credits Left:* `{new_wins}`\n"
@@ -1663,7 +1951,7 @@ def handle_callback_buttons(call):
                     bot.send_message(
                         target_uid,
                         "🎉 *আপনার কয়েন রিকোয়েস্ট অ্যাপ্রুভ হয়েছে!*\n"
-                        f"• *Member:* `{get_user_name(target_uid)}`\n"
+                        f"• *Friend:* `{get_user_name(target_uid)}`\n"
                         f"• *Request ID:* `{req_id}`\n"
                         f"• *Added Coins:* `+{req_coins}`\n"
                         f"• *Current Balance:* `{new_bal} Coins`",
@@ -1693,14 +1981,39 @@ def handle_callback_buttons(call):
                 return
             if call.data == "sec_add_group":
                 with state_lock:
-                    admin_waiting_group_id.add(user_id)
-                bot.answer_callback_query(call.id, "➕ Send -100 Group Chat ID...")
+                    admin_input_sessions[user_id] = {"action": "ADD_GROUP"}
+                bot.answer_callback_query(call.id, "➕ Send -100 Group ID...")
                 bot.send_message(
                     chat_id,
                     "➕ *গ্রুপ চ্যাট আইডি দিন:*\n"
-                    "যে গ্রুপে সিগন্যাল পাঠাতে চান, সেটির `-100` দিয়ে শুরু হওয়া চ্যাট আইডি লিখে পাঠান (যেমন: `-1001234567890`)।",
+                    "যে গ্রুপে সিগন্যাল চালু করতে চান, সেটির `-100` দিয়ে শুরু হওয়া চ্যাট আইডি লিখে পাঠান (যেমন: `-1001234567890`)।",
                     parse_mode="Markdown"
                 )
+            elif call.data == "sec_rem_group":
+                with state_lock:
+                    admin_input_sessions[user_id] = {"action": "REMOVE_GROUP"}
+                bot.answer_callback_query(call.id, "➖ Send -100 Group ID to remove...")
+                bot.send_message(
+                    chat_id,
+                    "➖ *রিমুভ করার গ্রুপ চ্যাট আইডি দিন:*\n"
+                    "যে গ্রুপটি লিস্ট থেকে বাদ দিতে চান, সেটির `-100` চ্যাট আইডি লিখে পাঠান।\n\n"
+                    + build_group_list_text(),
+                    parse_mode="Markdown"
+                )
+            elif call.data == "sec_set_target":
+                with state_lock:
+                    admin_input_sessions[user_id] = {"action": "SET_TARGET_GROUP"}
+                bot.answer_callback_query(call.id, "🎯 Select Group for WIN Target...")
+                bot.send_message(
+                    chat_id,
+                    "🎯 *টার্গেট WIN সেট করার গ্রুপ আইডি দিন:*\n"
+                    "কোন গ্রুপের জন্য টার্গেট সেট করতে চান, সেটির `-100` চ্যাট আইডি লিখে পাঠান।\n\n"
+                    + build_group_list_text(),
+                    parse_mode="Markdown"
+                )
+            elif call.data == "sec_grp_targets":
+                bot.answer_callback_query(call.id, "📊 Loading Group Targets...")
+                bot.send_message(chat_id, build_group_targets_report_text(), parse_mode="Markdown", reply_markup=get_secret_admin_markup())
             elif call.data == "sec_list_groups":
                 bot.answer_callback_query(call.id, "📋 Loading group list...")
                 bot.send_message(chat_id, build_group_list_text(), parse_mode="Markdown", reply_markup=get_secret_admin_markup())
@@ -1712,6 +2025,16 @@ def handle_callback_buttons(call):
                     admin_signal_broadcast_enabled = True
                     admin_signal_chats.add(str(chat_id).strip())
                     admin_signal_chats.add(str(user_id))
+                    for gid in managed_group_ids:
+                        s = _ensure_group_session_locked(gid)
+                        if s.get("status") != "RUNNING":
+                            s["status"] = "RUNNING"
+                            s["wins"] = 0
+                            s["losses"] = 0
+                            s["signals_sent"] = 0
+                            s["current_loss_step"] = 0
+                            s["max_loss_step"] = 0
+                            s["active_signal_counted"] = False
                 bot.answer_callback_query(call.id, "🟢 Admin Signal Engine ON!")
                 bot.send_message(chat_id, build_secret_admin_panel_text(user_id), parse_mode="Markdown", reply_markup=get_secret_admin_markup())
             elif call.data == "sec_sig_off":
@@ -1722,11 +2045,6 @@ def handle_callback_buttons(call):
             elif call.data == "sec_force_sig":
                 bot.answer_callback_query(call.id, "📡 Sending signal...")
                 send_admin_instant_signal(chat_id)
-            elif call.data == "sec_add_100":
-                with state_lock:
-                    user_coins[user_id] = user_coins.get(user_id, 0) + 100
-                bot.answer_callback_query(call.id, "🪙 +100 Coins added!")
-                bot.send_message(chat_id, build_secret_admin_panel_text(user_id), parse_mode="Markdown", reply_markup=get_secret_admin_markup())
             elif call.data == "sec_reset_stats":
                 reset_all_stats()
                 bot.answer_callback_query(call.id, "♻️ Stats reset!")
@@ -1742,7 +2060,7 @@ def handle_callback_buttons(call):
                         bot.delete_message(chat_id, call.message.message_id)
                 except Exception:
                     pass
-                bonus_note = "\n🎁 *রেফারারকে +50 Coins বোনাস পাঠানো হয়েছে!*" if got_bonus else ""
+                bonus_note = "\n🎁 *রেফারার বন্ধুকে +50 Coins বোনাস পাঠানো হয়েছে!*" if got_bonus else ""
                 send_three_part_welcome(chat_id, user_id, bonus_note=bonus_note)
             else:
                 bot.answer_callback_query(
@@ -1835,9 +2153,11 @@ def run_auto_system():
                     act and user_paid_wins.get(uid, 0) > 0 and uid in verified_private_users
                     for uid, act in user_paid_active.items()
                 )
-                has_adm_chats = len(_get_all_signal_targets_locked()) > 0
+                has_targets = len(_get_active_groups_locked()) > 0 or any(
+                    not str(c).startswith("-100") for c in admin_signal_chats
+                )
 
-            if not engine_on or (not has_paid_users and not has_adm_chats):
+            if not engine_on or (not has_paid_users and not has_targets):
                 time.sleep(CHECK_INTERVAL)
                 continue
 
