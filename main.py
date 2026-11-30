@@ -15,6 +15,7 @@ BOT_TOKEN = "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ"
 ADMIN_ID = 5451749892
 ADMIN_IDS = {5451749892}
 ADMIN_USERNAMES = {"nx_drk_onr"}
+SUPPORT_USERNAME = "@ONR_DARK_AI"
 GROUP_ID = "-1005451749892"
 
 # Secret admin slash command without spaces (PIN 22110 attached cleanly)
@@ -101,14 +102,17 @@ def get_bot_username():
     return "YourBotUsername"
 
 
-def clear_webhook_quietly():
+def reset_webhook_cleanly():
     try:
-        bot.remove_webhook()
+        bot.delete_webhook(drop_pending_updates=False)
     except Exception:
-        pass
+        try:
+            bot.remove_webhook()
+        except Exception:
+            pass
 
 
-clear_webhook_quietly()
+reset_webhook_cleanly()
 
 # Public slash commands only (secret admin command is completely hidden)
 try:
@@ -117,6 +121,7 @@ try:
         types.BotCommand("refer", "Get referral link & earn 50 coins"),
         types.BotCommand("coins", "Check coin balance & paid WIN credits"),
         types.BotCommand("buycoins", "Buy coins via Bkash (100 = 10 Taka)"),
+        types.BotCommand("support", "Contact admin support"),
         types.BotCommand("stats", "Show live signal stats"),
     ])
     logging.info("Public bot slash commands registered.")
@@ -210,10 +215,16 @@ coin_buy_sessions = {}       # {user_id_int: dict}
 pending_coin_requests = {}   # {req_id_str: dict}
 coin_req_counter = 0
 
+# Admin states for adding/removing -100 group chat IDs
+admin_waiting_group_id = set()  # set of admin user_ids awaiting -100 chat ID input
+
 # Admin-only signal broadcast control (NO free signal for normal users)
 admin_signal_broadcast_enabled = False
-admin_signal_chats = set()
-if GROUP_ID and str(GROUP_ID).strip():
+managed_group_ids = []       # ordered list of "-100..." group/channel IDs
+admin_signal_chats = set()   # active signal target chats (groups + admins)
+
+if GROUP_ID and str(GROUP_ID).strip().startswith("-100"):
+    managed_group_ids.append(str(GROUP_ID).strip())
     admin_signal_chats.add(str(GROUP_ID).strip())
 for aid in ADMIN_IDS:
     admin_signal_chats.add(str(aid).strip())
@@ -316,7 +327,7 @@ def credit_referral_if_eligible(referred_user_id):
 
 
 # ==========================================
-# USER KEYBOARD (NO FREE SIGNAL, NO ON/OFF)
+# USER KEYBOARD & SUPPORT (NO FREE SIGNAL)
 # ==========================================
 
 def get_user_reply_keyboard():
@@ -330,6 +341,7 @@ def get_user_reply_keyboard():
         types.KeyboardButton("🔗 Get Refer Link"),
     )
     kb.add(
+        types.KeyboardButton("🆘 Admin Support"),
         types.KeyboardButton("📊 Stats"),
     )
     return kb
@@ -352,6 +364,16 @@ def get_welcome_inline_markup():
         types.InlineKeyboardButton("💳 Buy Coins", callback_data="inline_buy_coins"),
         types.InlineKeyboardButton("💎 Paid WIN Packs", callback_data="inline_paid_packs"),
         types.InlineKeyboardButton("🔗 Get Refer Link", callback_data="inline_refer"),
+        types.InlineKeyboardButton("🆘 Admin Support", callback_data="inline_support"),
+    )
+    return markup
+
+
+def get_support_markup():
+    clean_user = SUPPORT_USERNAME.lstrip("@")
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton(f"📩 Contact {SUPPORT_USERNAME}", url=f"https://t.me/{clean_user}")
     )
     return markup
 
@@ -368,14 +390,31 @@ def get_admin_request_markup(req_id):
 def get_secret_admin_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
-        types.InlineKeyboardButton("📥 Pending Requests", callback_data="sec_pending_reqs"),
+        types.InlineKeyboardButton("➕ Add Group ID (-100)", callback_data="sec_add_group"),
+        types.InlineKeyboardButton("📋 Group List", callback_data="sec_list_groups"),
         types.InlineKeyboardButton("🟢 Signal ON (Admin)", callback_data="sec_sig_on"),
         types.InlineKeyboardButton("🔴 Signal OFF (Admin)", callback_data="sec_sig_off"),
+        types.InlineKeyboardButton("📥 Pending Requests", callback_data="sec_pending_reqs"),
         types.InlineKeyboardButton("📡 Force Signal Now", callback_data="sec_force_sig"),
         types.InlineKeyboardButton("🪙 +100 Coins (Admin)", callback_data="sec_add_100"),
         types.InlineKeyboardButton("♻️ Reset Stats", callback_data="sec_reset_stats"),
     )
     return markup
+
+
+def build_admin_support_message(user_id=None):
+    name_line = f"👤 *Member:* `{get_user_name(user_id)}`\n" if user_id else ""
+    return (
+        "╔══════════════════════════════╗\n"
+        "        🆘 *ADMIN SUPPORT CENTER* 🆘\n"
+        "╚══════════════════════════════╝\n\n"
+        f"{name_line}"
+        "যেকোনো সমস্যায় নিচে দেওয়া ইউজার নেমে *সমস্যাটির স্ক্রিনশট নিয়ে যোগাযোগ করুন*:\n\n"
+        f"👉 *Support Username:* `{SUPPORT_USERNAME}`\n\n"
+        "📌 *দ্রুত সমাধানের টিপস:*\n"
+        "• পেমেন্ট বা কয়েন সংক্রান্ত বিষয়ে লেনদেনের স্ক্রিনশট ও নাম্বার পাঠান।\n"
+        "• অন্য যেকোনো সমস্যার স্পষ্ট স্ক্রিনশটসহ মেসেজ দিন।"
+    )
 
 
 # ==========================================
@@ -464,7 +503,7 @@ def send_lock_prompt(chat_id, user_name="Member", reply_to_msg=None):
         "╚══════════════════════════════╝\n\n"
         f"👋 স্বাগতম, *{user_name}*!\n"
         "প্রিমিয়াম সিস্টেমে প্রবেশ করতে নিচের *প্রাইভেট চ্যানেলটি জয়েন বা জয়েন রিকোয়েস্ট পাঠিয়ে ভেরিফাই ক্লিক করুন*।\n\n"
-        "✨ ভেরিফাই সম্পন্ন হলেই আপনার নামসহ প্রফেশনাল ড্যাশবোর্ড আনলক হবে।"
+        "✨ ভেরিফাই সম্পন্ন হলেই আপনার ৩ ধাপের ওয়েলকাম গাইড ও পেইড ড্যাশবোর্ড আনলক হবে।"
     )
     if reply_to_msg is not None:
         bot.reply_to(reply_to_msg, text, parse_mode="Markdown", reply_markup=get_lock_markup())
@@ -503,33 +542,52 @@ def check_access_allowed(message_or_call, is_callback=False):
 
 
 # ==========================================
-# PROFESSIONAL WELCOME, COINS & ADMIN UI
+# 3-PART WELCOME MESSAGES, COINS & ADMIN UI
 # ==========================================
 
-def build_welcome_message(user_id):
+def send_three_part_welcome(chat_id, user_id, bonus_note=""):
     name = get_user_name(user_id)
     coins, paid_wins, ref_cnt, is_active = get_user_wallet(user_id)
     pack_status = f"🟢 ACTIVE (`{paid_wins}` WIN left)" if is_active and paid_wins > 0 else "⚪ No Active Paid Pack"
 
-    return (
+    # Message 1: Welcome Message with user's name/username
+    msg_1 = (
         "╔══════════════════════════════╗\n"
-        "    👑 *NX DARK™ PREMIUM PORTAL* 👑\n"
+        "     🌟 *1/3 • WELCOME MESSAGE* 🌟\n"
         "╚══════════════════════════════╝\n\n"
-        f"🌟 *স্বাগতম, {name}!*\n"
-        "মাহাদি এনএক্স ডিআরকে প্রিমিয়াম পেইড সিগন্যাল সিস্টেমে আপনাকে আন্তরিক স্বাগতম।\n\n"
-        "📌 *গুরুত্বপূর্ণ তথ্য ও নিয়মাবলি:*\n"
-        "• এই বটে *কোনো ফ্রি সিগন্যাল নেই*; শুধুমাত্র *পেইড Guaranteed WIN সিগন্যাল* দেওয়া হয়।\n"
-        "• প্রতি সফল রেফারে পাবেন *+50 Coins* বোনাস।\n"
-        "• Guaranteed WIN প্যাকেজে *লস হলে ক্রেডিট কাটে না*; কেবল *WIN* হলেই ১ করে কমে।\n\n"
-        "💼 *আপনার অ্যাকাউন্ট সারসংক্ষেপ:*\n"
-        f"• *Coins Balance:* `{coins}`\n"
-        f"• *Paid WIN Status:* {pack_status}\n"
-        f"• *Verified Referrals:* `{ref_cnt}`\n"
-        f"• *Coin Rate:* `100 Coins = 10 Taka`\n"
-        f"• *Bkash Number:* `{BKASH_NUMBER}`\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "👇 নিচের মেনু থেকে *💳 Buy Coins* বা *💎 Paid WIN Packs* সিলেক্ট করুন।"
+        f"👋 স্বাগতম, *{name}*!{bonus_note}\n"
+        "মাহাদি এনএক্স ডিআরকে প্রিমিয়াম প্ল্যাটফর্মে আপনাকে আন্তরিক শুভেচ্ছা ও স্বাগতম।"
     )
+
+    # Message 2: Main Core System & Features
+    msg_2 = (
+        "╔══════════════════════════════╗\n"
+        "      💎 *2/3 • MAIN SYSTEM* 💎\n"
+        "╚══════════════════════════════╝\n\n"
+        "📌 *মূল সিস্টেম ও নিয়মাবলি:*\n"
+        "• এই বটে *কোনো ফ্রি সিগন্যাল নেই*; শুধুমাত্র *পেইড Guaranteed WIN সিগন্যাল* দেওয়া হয়।\n"
+        f"• *Coin Rate:* `100 Coins = 10 Taka`\n"
+        f"• *Bkash Number:* `{BKASH_NUMBER}`\n"
+        f"• *Refer Bonus:* প্রতি সফল রেফারে `+{REFERRAL_REWARD_COINS} Coins`\n\n"
+        "💼 *আপনার বর্তমান স্ট্যাটাস:*\n"
+        f"• *Coins:* `{coins}`  |  *Refers:* `{ref_cnt}`\n"
+        f"• *Paid WIN Pack:* {pack_status}"
+    )
+
+    # Message 3: Extra Value, Protection Rules & Support Guide
+    msg_3 = (
+        "╔══════════════════════════════╗\n"
+        "    🛡️ *3/3 • PRO RULES & HELP* 🛡️\n"
+        "╚══════════════════════════════╝\n\n"
+        "✨ *অতিরিক্ত সুবিধা:*\n"
+        "• *Loss Protection:* Guaranteed WIN প্যাকেজে **লস হলে ক্রেডিট কাটে না**; কেবল **WIN** হলেই ১ করে কমে।\n"
+        "• *Instant Coin Buy:* `💳 Buy Coins` চেপে অ্যামাউন্ট, স্ক্রিনশট ও নাম্বার দিলে দ্রুত অ্যাডমিন যাচাই করে।\n"
+        f"• *Support:* কোনো সমস্যায় স্ক্রিনশট নিয়ে `{SUPPORT_USERNAME}`-এ যোগাযোগ করুন।"
+    )
+
+    bot.send_message(chat_id, msg_1, parse_mode="Markdown", reply_markup=get_user_reply_keyboard())
+    bot.send_message(chat_id, msg_2, parse_mode="Markdown")
+    bot.send_message(chat_id, msg_3, parse_mode="Markdown", reply_markup=get_welcome_inline_markup())
 
 
 def start_buy_coins_flow(chat_id, user_id):
@@ -594,6 +652,21 @@ def build_wallet_and_refer_text(user_id):
     )
 
 
+def build_group_list_text():
+    with state_lock:
+        grp_list = list(managed_group_ids)
+    if not grp_list:
+        return "📭 বর্তমানে কোনো `-100` গ্রুপ চ্যাট আইডি যুক্ত করা হয়নি। *➕ Add Group ID (-100)* চাপুন।"
+    lines = [
+        "╔══════════════════════════════╗",
+        "      📋 *MANAGED SIGNAL GROUPS* 📋",
+        "╚══════════════════════════════╝",
+    ]
+    for idx, gid in enumerate(grp_list, start=1):
+        lines.append(f"{idx}. `{gid}`")
+    return "\n".join(lines)
+
+
 def build_secret_admin_panel_text(admin_uid):
     admin_name = get_user_name(admin_uid)
     coins, paid_wins, ref_cnt, _ = get_user_wallet(admin_uid)
@@ -602,7 +675,8 @@ def build_secret_admin_panel_text(admin_uid):
         pending_cnt = len(pending_coin_requests)
         v_users = len(verified_private_users)
         j_reqs = len(join_requested_users)
-        active_chats_cnt = len(admin_signal_chats)
+        grp_cnt = len(managed_group_ids)
+        grp_preview = ", ".join(f"`{g}`" for g in managed_group_ids) if managed_group_ids else "`None`"
         ch_id = detected_channel_id or "Auto-detecting"
     return (
         "╔══════════════════════════════╗\n"
@@ -610,7 +684,7 @@ def build_secret_admin_panel_text(admin_uid):
         "╚══════════════════════════════╝\n\n"
         f"• *Admin:* `{admin_name}` (`{admin_uid}`)\n"
         f"• *Admin Signal Engine:* `{'🟢 ON' if sig_on else '🔴 OFF'}`\n"
-        f"• *Target Signal Chats:* `{active_chats_cnt}`\n"
+        f"• *Managed Groups ({grp_cnt}):* {grp_preview}\n"
         f"• *Coins:* `{coins}` | *Paid WIN:* `{paid_wins}` | *Refers:* `{ref_cnt}`\n"
         f"• *Pending Coin Requests:* `{pending_cnt}`\n"
         f"• *Verified Users:* `{v_users}` | *Join Reqs:* `{j_reqs}`\n"
@@ -719,11 +793,6 @@ def reset_all_stats():
 
 
 def settle_paid_win_for_user(user_id, is_win):
-    """
-    - Loss does NOT reduce guaranteed WIN balance.
-    - WIN reduces guaranteed WIN balance by 1.
-    - When remaining guaranteed WIN hits 0, paid pack finishes.
-    """
     uid = int(user_id)
     with state_lock:
         if not user_paid_active.get(uid, False):
@@ -975,7 +1044,7 @@ def build_signal_text(target_issue_str, prediction, sig_num, conf_pct, m_tag, pa
     with state_lock:
         mode_lbl = active_market_mode
     side_badge = "🔴 *BIG*" if prediction == "BIG" else "🟢 *SMALL*"
-    paid_line = f"💎 *Paid WIN Left:* `{paid_left}`\n" if paid_left > 0 else "👑 *Admin Special Signal*\n"
+    paid_line = f"💎 *Paid WIN Left:* `{paid_left}`\n" if paid_left > 0 else "👑 *Admin Signal*\n"
     return (
         "╔══════════════════════════════╗\n"
         "      🎯 *WINGO 30S PAID SIGNAL* 🎯\n"
@@ -1026,10 +1095,15 @@ def send_signal_to_chat(chat_id, target_issue_str, prediction, sig_num, conf_pct
     return _safe_send_message(cid, message)
 
 
+def _get_all_signal_targets_locked():
+    targets = set(admin_signal_chats) | set(managed_group_ids)
+    return list(targets)
+
+
 def broadcast_paid_and_admin_signals(target_issue_str, prediction, conf_pct, m_tag):
     """
     Sends signals ONLY when admin enabled signal engine, and ONLY to:
-    1) Admin-configured signal chats (admins/group), and
+    1) Managed -100 group IDs & admin signal chats, and
     2) Users who have an ACTIVE paid Guaranteed WIN pack.
     Zero free signals are sent to non-paying users.
     """
@@ -1039,7 +1113,7 @@ def broadcast_paid_and_admin_signals(target_issue_str, prediction, conf_pct, m_t
             return
         total_signals += 1
         sig_num = total_signals
-        adm_targets = list(admin_signal_chats)
+        adm_targets = _get_all_signal_targets_locked()
         paid_users = [
             uid for uid, act in user_paid_active.items()
             if act and user_paid_wins.get(uid, 0) > 0 and uid in verified_private_users
@@ -1060,7 +1134,7 @@ def broadcast_results_for_active_recipients(issue_str, is_win):
     with state_lock:
         if not admin_signal_broadcast_enabled:
             return
-        adm_targets = list(admin_signal_chats)
+        adm_targets = _get_all_signal_targets_locked()
         paid_users = [
             uid for uid, act in user_paid_active.items()
             if act and user_paid_wins.get(uid, 0) > 0 and uid in verified_private_users
@@ -1142,7 +1216,7 @@ def handle_secret_admin_entry(message):
 
     uid = int(user_obj.id)
     with state_lock:
-        admin_signal_chats.add(str(message.chat.id).strip())
+        admin_waiting_group_id.discard(uid)
         admin_signal_chats.add(str(uid))
 
     bot.reply_to(
@@ -1161,12 +1235,16 @@ def handle_start(message):
     register_user_identity(user_obj)
 
     if is_group:
-        with state_lock:
-            admin_signal_chats.add(str(message.chat.id).strip())
+        cid_str = str(message.chat.id).strip()
+        if cid_str.startswith("-100"):
+            with state_lock:
+                if cid_str not in managed_group_ids:
+                    managed_group_ids.append(cid_str)
+                admin_signal_chats.add(cid_str)
         if is_admin_user(user_obj):
             bot.reply_to(
                 message,
-                f"👋 স্বাগতম অ্যাডমিন *{format_user_display_name(user_obj)}*! গ্রুপটি সিগন্যাল লিস্টে যুক্ত হয়েছে।",
+                f"👋 স্বাগতম অ্যাডমিন *{format_user_display_name(user_obj)}*! গ্রুপ `{cid_str}` সিগন্যাল লিস্টে যুক্ত হয়েছে।",
                 parse_mode="Markdown"
             )
         return
@@ -1182,20 +1260,24 @@ def handle_start(message):
     if not check_access_allowed(message, is_callback=False):
         return
 
-    if user_obj:
-        credit_referral_if_eligible(uid)
+    got_bonus = credit_referral_if_eligible(uid) if user_obj else False
+    bonus_note = "\n🎁 *রেফারারকে +50 Coins বোনাস পাঠানো হয়েছে!*" if got_bonus else ""
+    send_three_part_welcome(message.chat.id, uid, bonus_note=bonus_note)
 
+
+@bot.message_handler(commands=["support"])
+def handle_support_cmd(message):
+    if message.chat and message.chat.type != "private":
+        return
+    uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
+    register_user_identity(message.from_user)
+    if not check_access_allowed(message, is_callback=False):
+        return
     bot.reply_to(
         message,
-        build_welcome_message(uid),
+        build_admin_support_message(uid),
         parse_mode="Markdown",
-        reply_markup=get_user_reply_keyboard()
-    )
-    bot.send_message(
-        message.chat.id,
-        "⚡ *কুইক অ্যাকশন:*",
-        parse_mode="Markdown",
-        reply_markup=get_welcome_inline_markup()
+        reply_markup=get_support_markup()
     )
 
 
@@ -1286,11 +1368,50 @@ def handle_text_and_menu(message):
     uid = int(user_obj.id) if user_obj else int(message.chat.id)
     register_user_identity(user_obj)
 
+    # Admin adding -100 group chat ID
+    if is_admin_user(user_obj):
+        with state_lock:
+            waiting_grp = uid in admin_waiting_group_id
+        if waiting_grp:
+            cand = txt.strip()
+            if not cand.startswith("-100") or not cand[4:].isdigit():
+                bot.reply_to(
+                    message,
+                    "⚠️ অনুগ্রহ করে সঠিক গ্রুপ/চ্যাট আইডি দিন যা `-100` দিয়ে শুরু হয় (যেমন: `-1001234567890`)।",
+                    parse_mode="Markdown"
+                )
+                return
+
+            with state_lock:
+                admin_waiting_group_id.discard(uid)
+                if cand not in managed_group_ids:
+                    managed_group_ids.append(cand)
+                admin_signal_chats.add(cand)
+                admin_signal_broadcast_enabled = True
+
+            bot.reply_to(
+                message,
+                f"✅ *গ্রুপ চ্যাট আইডি যুক্ত হয়েছে এবং সিগন্যাল চালু করা হয়েছে!*\n"
+                f"• *Group Chat ID:* `{cand}`\n"
+                f"• *Signal Engine:* `🟢 ON`",
+                parse_mode="Markdown",
+                reply_markup=get_secret_admin_markup()
+            )
+            _safe_send_message(
+                cand,
+                "╔══════════════════════════════╗\n"
+                "    👑 *NX DARK™ GROUP SIGNAL ACTIVE* 👑\n"
+                "╚══════════════════════════════╝\n\n"
+                f"এই গ্রুপ (`{cand}`) সিগন্যাল সিস্টেমে যুক্ত হয়েছে। Live WinGo 30S সিগন্যাল এখানে আসবে।"
+            )
+            return
+
     menu_buttons = {
         "💳 Buy Coins",
         "💎 Paid WIN Packs",
         "🪙 My Coins",
         "🔗 Get Refer Link",
+        "🆘 Admin Support",
         "📊 Stats",
     }
 
@@ -1314,6 +1435,13 @@ def handle_text_and_menu(message):
             )
         elif txt == "🔗 Get Refer Link":
             bot.reply_to(message, build_wallet_and_refer_text(uid), parse_mode="Markdown", reply_markup=get_user_reply_keyboard())
+        elif txt == "🆘 Admin Support":
+            bot.reply_to(
+                message,
+                build_admin_support_message(uid),
+                parse_mode="Markdown",
+                reply_markup=get_support_markup()
+            )
         elif txt == "📊 Stats":
             bot.reply_to(message, format_stats_block(), parse_mode="Markdown", reply_markup=get_user_reply_keyboard())
         return
@@ -1550,7 +1678,7 @@ def handle_callback_buttons(call):
                 try:
                     bot.send_message(
                         target_uid,
-                        f"❌ *আপনার কয়েন রিকোয়েস্ট (`{req_id}`) রিজেক্ট করা হয়েছে।* প্রয়োজনে বিকাশ `{BKASH_NUMBER}`-এ যোগাযোগ করুন।",
+                        f"❌ *আপনার কয়েন রিকোয়েস্ট (`{req_id}`) রিজেক্ট করা হয়েছে।* প্রয়োজনে বিকাশ `{BKASH_NUMBER}` অথবা সাপোর্ট `{SUPPORT_USERNAME}`-এ যোগাযোগ করুন।",
                         parse_mode="Markdown",
                         reply_markup=get_user_reply_keyboard()
                     )
@@ -1559,11 +1687,24 @@ def handle_callback_buttons(call):
                 bot.send_message(chat_id, f"❌ Rejected `{req_id}` for `{target_uid}`.", parse_mode="Markdown")
             return
 
-        # Admin-only secret panel actions (Signal ON/OFF, Force Signal, Pending Requests, etc.)
+        # Admin-only secret panel actions
         if call.data and call.data.startswith("sec_"):
             if not is_admin_user(user_obj):
                 return
-            if call.data == "sec_pending_reqs":
+            if call.data == "sec_add_group":
+                with state_lock:
+                    admin_waiting_group_id.add(user_id)
+                bot.answer_callback_query(call.id, "➕ Send -100 Group Chat ID...")
+                bot.send_message(
+                    chat_id,
+                    "➕ *গ্রুপ চ্যাট আইডি দিন:*\n"
+                    "যে গ্রুপে সিগন্যাল পাঠাতে চান, সেটির `-100` দিয়ে শুরু হওয়া চ্যাট আইডি লিখে পাঠান (যেমন: `-1001234567890`)।",
+                    parse_mode="Markdown"
+                )
+            elif call.data == "sec_list_groups":
+                bot.answer_callback_query(call.id, "📋 Loading group list...")
+                bot.send_message(chat_id, build_group_list_text(), parse_mode="Markdown", reply_markup=get_secret_admin_markup())
+            elif call.data == "sec_pending_reqs":
                 bot.answer_callback_query(call.id, "📥 Loading pending requests...")
                 send_pending_requests_to_admin(chat_id)
             elif call.data == "sec_sig_on":
@@ -1602,12 +1743,7 @@ def handle_callback_buttons(call):
                 except Exception:
                     pass
                 bonus_note = "\n🎁 *রেফারারকে +50 Coins বোনাস পাঠানো হয়েছে!*" if got_bonus else ""
-                bot.send_message(
-                    chat_id,
-                    build_welcome_message(user_id) + bonus_note,
-                    parse_mode="Markdown",
-                    reply_markup=get_user_reply_keyboard()
-                )
+                send_three_part_welcome(chat_id, user_id, bonus_note=bonus_note)
             else:
                 bot.answer_callback_query(
                     call.id,
@@ -1631,6 +1767,10 @@ def handle_callback_buttons(call):
             bot.answer_callback_query(call.id, "🔗 রেফার লিংক প্রস্তুত...")
             bot.send_message(chat_id, build_wallet_and_refer_text(user_id), parse_mode="Markdown", reply_markup=get_user_reply_keyboard())
 
+        elif call.data == "inline_support":
+            bot.answer_callback_query(call.id, "🆘 Admin Support...")
+            bot.send_message(chat_id, build_admin_support_message(user_id), parse_mode="Markdown", reply_markup=get_support_markup())
+
         elif call.data in ("unlock_win_5", "unlock_win_10", "unlock_win_20"):
             pack_key = call.data.replace("unlock_", "", 1)
             _unlock_paid_win_pack(call, pack_key)
@@ -1645,9 +1785,10 @@ def handle_callback_buttons(call):
 
 def start_telegram_polling():
     logging.info("Telegram polling thread started immediately.")
-    conflict_wait = 10
+    conflict_wait = 6
     while True:
         try:
+            reset_webhook_cleanly()
             bot.infinity_polling(
                 timeout=15,
                 long_polling_timeout=10,
@@ -1661,20 +1802,20 @@ def start_telegram_polling():
                     "chat_join_request",
                 ]
             )
-            conflict_wait = 10
+            conflict_wait = 6
         except ApiTelegramException as e:
             err_str = str(e)
             if "409" in err_str or "conflict" in err_str.lower():
-                logging.warning(f"409 conflict detected; backing off {conflict_wait}s...")
+                logging.warning(f"Polling session refreshing in {conflict_wait}s...")
                 time.sleep(conflict_wait)
-                clear_webhook_quietly()
-                conflict_wait = min(30, conflict_wait + 5)
+                reset_webhook_cleanly()
+                conflict_wait = min(20, conflict_wait + 4)
             else:
-                logging.error(f"Telegram polling error: {e}. Retrying in 3s...")
-                time.sleep(3)
+                logging.error(f"Telegram polling error: {e}. Retrying in 2s...")
+                time.sleep(2)
         except Exception as e:
-            logging.error(f"Polling unexpected error: {e}. Retrying in 3s...")
-            time.sleep(3)
+            logging.error(f"Polling unexpected error: {e}. Retrying in 2s...")
+            time.sleep(2)
 
 
 # ==========================================
@@ -1694,7 +1835,7 @@ def run_auto_system():
                     act and user_paid_wins.get(uid, 0) > 0 and uid in verified_private_users
                     for uid, act in user_paid_active.items()
                 )
-                has_adm_chats = len(admin_signal_chats) > 0
+                has_adm_chats = len(_get_all_signal_targets_locked()) > 0
 
             if not engine_on or (not has_paid_users and not has_adm_chats):
                 time.sleep(CHECK_INTERVAL)
@@ -1776,7 +1917,7 @@ if __name__ == "__main__":
             break
         except Exception as fatal_err:
             logging.critical(
-                "Fatal connection error: %s. Restarting in 5 seconds...",
+                "Fatal connection error: %s. Restarting in 3 seconds...",
                 fatal_err
             )
-            time.sleep(5)
+            time.sleep(3)
