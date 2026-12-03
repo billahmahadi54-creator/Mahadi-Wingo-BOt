@@ -34,6 +34,7 @@ SIGNAL_REACTIONS_ENABLED = True
 SIGNAL_REACTION_EMOJI = "🔥"
 SHOW_RESULT_MESSAGES = True
 AUTO_START_PREDICTION_ON_CHANNEL_ADD = True
+AUTO_DELETE_CHANNEL_MESSAGES = True
 
 DEFAULT_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state.json")
 STATE_FILE = os.environ.get("STATE_FILE", DEFAULT_STATE_PATH)
@@ -763,10 +764,6 @@ def broadcast_bot_updated_start_notice(force=False):
 # CHANNEL VERIFICATION & AUTO-PREDICTION LINK
 # ==========================================
 def verify_bot_channel_permissions(chat_id):
-    """
-    যাচাই করে বট কি ওই চ্যানেল/গ্রুপে অ্যাডমিন আছে এবং মেসেজ পোস্ট করার অনুমতি (can_post_messages) পেয়েছে।
-    রিটার্ন: (ok: bool, status_str: str, reason: str)
-    """
     try:
         me = bot.get_me()
         bot_id = getattr(me, "id", None)
@@ -841,10 +838,6 @@ def _trigger_initial_prediction_for_channel(cid_str, uid=None):
 
 
 def attach_channel_to_context(chat, actor=None, is_admin_status=True):
-    """
-    চ্যানেল/গ্রুপে বট যুক্ত হলে পারমিশন যাচাই করে, ডাটা সেভ করে,
-    কনফার্মেশন পাঠায় এবং সক্রিয় থাকলে সাথে সাথে প্রেডিকশন চালু ও সেন্ড করে।
-    """
     try:
         if not chat or getattr(chat, "id", None) is None:
             return None
@@ -1302,7 +1295,6 @@ def _normalize_target_identifier(raw_target):
 
 
 def link_channel_or_group_manually(user_id, raw_target):
-    """চ্যানেল/গ্রুপ যাচাই করে লিংক করে এবং সক্রিয় থাকলে প্রেডিকশন চালু করে।"""
     try:
         uid = int(user_id)
         ensure_user_wallet(uid)
@@ -3933,8 +3925,18 @@ def handle_join_request(join_req):
 def handle_channel_post(message):
     try:
         if message and message.chat and message.chat.id:
+            cid_s = str(message.chat.id).strip()
             set_detected_channel(message.chat.id)
             attach_channel_to_context(message.chat, actor=None, is_admin_status=True)
+
+            if AUTO_DELETE_CHANNEL_MESSAGES and getattr(message, "message_id", None):
+                with state_lock:
+                    tracked = (cid_s in bot_added_channels) or (cid_s in channel_owner_map)
+                if tracked:
+                    try:
+                        bot.delete_message(message.chat.id, message.message_id)
+                    except Exception:
+                        pass
     except Exception as e:
         logging.debug(f"channel_post_handler note: {e}")
 
@@ -4629,7 +4631,7 @@ def run_auto_system():
                         last_processed_issue = issue_number
                         target_issue = next_issue
                         pending_prediction = pred
-                    broadcast_paid_and_admin_signals(next_issue, pred, conf_pct, m_t)
+                    broadcast_paid_and_admin_signals(next_issue, pred, conf_pct, m_tag)
 
                 elif is_new_issue:
                     current_issue_num = issue_to_int(issue_number)
