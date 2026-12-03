@@ -14,7 +14,7 @@ from telebot.apihelper import ApiTelegramException
 # ==========================================
 # CONFIGURATION
 # ==========================================
-BOT_TOKEN = os.environ.get("9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ", "PASTE_NEW_BOT_TOKEN_HERE").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ").strip()
 ADMIN_ID = 5451749892
 ADMIN_IDS = {5451749892}
 ADMIN_USERNAMES = {"nx_drk_onr"}
@@ -27,7 +27,6 @@ BKASH_NUMBER = "01750910080"
 COINS_PER_UNIT = 100
 BDT_PER_UNIT = 10.0  # 100 coins = 10 taka
 
-# Render-friendly writable path fallback
 DEFAULT_STATE_PATH = "/tmp/bot_state.json" if os.path.isdir("/tmp") else "bot_state.json"
 STATE_FILE = os.environ.get("STATE_FILE", DEFAULT_STATE_PATH)
 
@@ -89,12 +88,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 
-if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
-    logging.warning(
-        "BOT_TOKEN is not set yet! Set BOT_TOKEN in Render Environment Variables or replace PASTE_NEW_BOT_TOKEN_HERE in code."
-    )
-
-bot = telebot.TeleBot(BOT_TOKEN if BOT_TOKEN != "PASTE_NEW_BOT_TOKEN_HERE" else "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", threaded=True, num_threads=8)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8)
 BOT_USERNAME_CACHE = None
 
 
@@ -142,7 +136,7 @@ def format_user_display_name(user):
 
 
 def react_to_message(chat_id, message_id, emoji="🔥"):
-    if not chat_id or not message_id or not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
+    if not chat_id or not message_id:
         return
     try:
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/setMessageReaction"
@@ -152,7 +146,7 @@ def react_to_message(chat_id, message_id, emoji="🔥"):
             "reaction": [{"type": "emoji", "emoji": emoji}],
             "is_big": True,
         }
-        requests.post(url, json=payload, timeout=4)
+        requests.post(url, json=payload, timeout=3)
     except Exception:
         pass
 
@@ -211,34 +205,57 @@ def get_styled_reply_keyboard_dict():
     }
 
 
+def _strip_button_styles(markup_dict):
+    if not isinstance(markup_dict, dict):
+        return markup_dict
+    cleaned = dict(markup_dict)
+    for row_key in ("keyboard", "inline_keyboard"):
+        if row_key in cleaned and isinstance(cleaned[row_key], list):
+            cleaned[row_key] = [
+                [{k: v for k, v in btn.items() if k != "style"} for btn in row]
+                for row in cleaned[row_key]
+            ]
+    return cleaned
+
+
 def send_styled_message(chat_id, text, reply_markup=None, parse_mode="HTML", reply_to_message_id=None):
-    if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
-        return False
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    rm = reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+
     payload = {"chat_id": chat_id, "text": text}
     if parse_mode:
         payload["parse_mode"] = parse_mode
     if reply_to_message_id:
         payload["reply_to_message_id"] = int(reply_to_message_id)
-    if reply_markup is not None:
-        payload["reply_markup"] = reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+    if rm is not None:
+        payload["reply_markup"] = rm
 
     try:
         resp = requests.post(url, json=payload, timeout=10)
         data = resp.json() if resp.content else {}
         if data.get("ok"):
             return True
+
+        # Retry without custom button 'style' field
         if isinstance(payload.get("reply_markup"), dict):
-            cleaned_rm = dict(payload["reply_markup"])
-            for row_key in ("keyboard", "inline_keyboard"):
-                if row_key in cleaned_rm:
-                    cleaned_rm[row_key] = [
-                        [{k: v for k, v in btn.items() if k != "style"} for btn in row]
-                        for row in cleaned_rm[row_key]
-                    ]
-            payload["reply_markup"] = cleaned_rm
+            payload["reply_markup"] = _strip_button_styles(payload["reply_markup"])
             resp2 = requests.post(url, json=payload, timeout=10)
-            return bool(resp2.json().get("ok"))
+            data2 = resp2.json() if resp2.content else {}
+            if data2.get("ok"):
+                return True
+
+        # Retry without HTML parse_mode if formatting caused rejection
+        if parse_mode:
+            fallback_payload = {
+                "chat_id": chat_id,
+                "text": text.replace("<b>", "").replace("</b>", "")
+                .replace("<i>", "").replace("</i>", "")
+                .replace("<code>", "").replace("</code>", ""),
+            }
+            if isinstance(payload.get("reply_markup"), dict):
+                fallback_payload["reply_markup"] = _strip_button_styles(payload["reply_markup"])
+            resp3 = requests.post(url, json=fallback_payload, timeout=10)
+            return bool(resp3.json().get("ok"))
     except Exception as e:
         logging.warning(f"send_styled_message error for {chat_id}: {e}")
     return False
@@ -500,21 +517,6 @@ for aid in ADMIN_IDS:
     admin_signal_chats.add(str(aid).strip())
 
 load_persistent_state()
-
-if BOT_TOKEN and BOT_TOKEN != "PASTE_NEW_BOT_TOKEN_HERE":
-    reset_webhook_cleanly()
-    try:
-        bot.set_my_commands([
-            types.BotCommand("start", "Start & quick dashboard"),
-            types.BotCommand("gift", "Redeem a gift code for bonus coins"),
-            types.BotCommand("refer", "Get referral link & earn 50 coins"),
-            types.BotCommand("coins", "Check coin balance & plan"),
-            types.BotCommand("buycoins", "Buy coins via Bkash (100 = 10 Taka)"),
-            types.BotCommand("support", "Contact admin support"),
-            types.BotCommand("stats", "Show session report & accuracy"),
-        ])
-    except Exception as cmd_err:
-        logging.warning(f"Could not register slash commands: {cmd_err}")
 
 
 def register_user_identity(user):
@@ -998,7 +1000,10 @@ def check_access_allowed(message_or_call, is_callback=False):
             return True
         if verify_and_mark_channel_member(user_obj, allow_existing_member_fallback=False):
             return True
-        bot.answer_callback_query(message_or_call.id, "🔒 চ্যানেল জয়েন করে ভেরিফাই করুন!", show_alert=True)
+        try:
+            bot.answer_callback_query(message_or_call.id, "🔒 চ্যানেল জয়েন করে ভেরিফাই করুন!", show_alert=True)
+        except Exception:
+            pass
         send_lock_prompt(chat_id, user_name=format_user_display_name(user_obj))
         return False
     else:
@@ -1931,7 +1936,6 @@ def handle_secret_admin_entry(message):
     if not is_admin_user(user_obj):
         return
     register_user_identity(user_obj)
-    react_to_message(message.chat.id, message.message_id, "⚡")
     cmd_entered = (message.text or "").strip().split()[0].lower()
     if cmd_entered != SECRET_ADMIN_COMMAND.lower():
         return
@@ -1956,7 +1960,6 @@ def handle_start(message):
     uid = int(user_obj.id) if user_obj else int(message.chat.id)
     is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
     register_user_identity(user_obj)
-    react_to_message(message.chat.id, message.message_id, "🎉")
 
     if is_group:
         cid_str = str(message.chat.id).strip()
@@ -2008,7 +2011,6 @@ def handle_gift_cmd(message):
         return
     uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
     register_user_identity(message.from_user)
-    react_to_message(message.chat.id, message.message_id, "🎁")
     if not check_access_allowed(message, is_callback=False):
         return
     prompt_user_gift_code(message.chat.id, uid)
@@ -2022,7 +2024,6 @@ def handle_support_cmd(message):
         return
     uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
     register_user_identity(message.from_user)
-    react_to_message(message.chat.id, message.message_id, "❤️")
     if not check_access_allowed(message, is_callback=False):
         return
     send_styled_message(message.chat.id, build_admin_support_message(uid), reply_markup=get_support_markup(), reply_to_message_id=message.message_id)
@@ -2036,7 +2037,6 @@ def handle_refer_coins_cmd(message):
         return
     uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
     register_user_identity(message.from_user)
-    react_to_message(message.chat.id, message.message_id, "🪙")
     if not check_access_allowed(message, is_callback=False):
         return
     send_styled_message(message.chat.id, build_my_plan_text(uid), reply_markup=get_styled_reply_keyboard_dict(), reply_to_message_id=message.message_id)
@@ -2050,7 +2050,6 @@ def handle_buycoins_cmd(message):
         return
     uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
     register_user_identity(message.from_user)
-    react_to_message(message.chat.id, message.message_id, "💳")
     if not check_access_allowed(message, is_callback=False):
         return
     start_buy_coins_flow(message.chat.id, uid)
@@ -2064,7 +2063,6 @@ def handle_stats_cmd(message):
         return
     uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
     register_user_identity(message.from_user)
-    react_to_message(message.chat.id, message.message_id, "🔥")
     if not check_access_allowed(message, is_callback=False):
         return
     send_styled_message(message.chat.id, format_stats_block(), reply_markup=get_styled_reply_keyboard_dict(), reply_to_message_id=message.message_id)
@@ -2078,7 +2076,6 @@ def handle_photo_for_coin_buy(message):
         return
     uid = int(message.from_user.id) if message.from_user else int(message.chat.id)
     register_user_identity(message.from_user)
-    react_to_message(message.chat.id, message.message_id, "📸")
     if not check_access_allowed(message, is_callback=False):
         return
 
@@ -2113,7 +2110,6 @@ def handle_text_and_menu(message):
     user_obj = message.from_user
     uid = int(user_obj.id) if user_obj else int(message.chat.id)
     register_user_identity(user_obj)
-    react_to_message(message.chat.id, message.message_id, "🔥")
 
     # Admin interactive flows
     if is_admin_user(user_obj):
@@ -2448,7 +2444,6 @@ def handle_text_and_menu(message):
         with state_lock:
             waiting_gift_code_users.discard(uid)
         ok, res_msg = redeem_gift_code_for_user(uid, txt)
-        react_to_message(message.chat.id, message.message_id, "🎉" if ok else "😅")
         send_styled_message(message.chat.id, res_msg, reply_markup=get_styled_reply_keyboard_dict(), reply_to_message_id=message.message_id)
         return
 
@@ -2592,7 +2587,6 @@ def handle_text_and_menu(message):
             pending_coin_requests[req_id] = req_data
             target_admins = set(ADMIN_IDS) | {int(ADMIN_ID)}
 
-        react_to_message(message.chat.id, message.message_id, "🎉")
         send_styled_message(
             message.chat.id,
             f"✅ <b>রিকোয়েস্ট পাঠানো হয়েছে!</b> (<code>{esc(req_id)}</code>) — <code>{req_data['coins']} Coins</code> (<code>{req_data['bdt']:.2f} Taka</code>)।",
@@ -2701,25 +2695,6 @@ def handle_join_request(join_req):
             credit_referral_if_eligible(uid)
     except Exception as e:
         logging.debug(f"chat_join_request_handler note: {e}")
-
-
-@bot.chat_member_handler()
-def handle_chat_member_update(update):
-    try:
-        new_status = getattr(update.new_chat_member, "status", "")
-        user = getattr(update.new_chat_member, "user", None)
-        chat = getattr(update, "chat", None)
-        if chat and chat.id and chat.type == "channel":
-            set_detected_channel(chat.id)
-            if user and new_status in ("member", "administrator", "creator"):
-                uid = int(user.id)
-                register_user_identity(user)
-                with state_lock:
-                    verified_private_users.add(uid)
-                save_persistent_state()
-                credit_referral_if_eligible(uid)
-    except Exception as e:
-        logging.debug(f"chat_member_handler note: {e}")
 
 
 @bot.channel_post_handler(func=lambda msg: True)
@@ -3044,28 +3019,24 @@ def handle_callback_buttons(call):
 # POLLING & 24/7 LOOP
 # ==========================================
 def start_telegram_polling():
-    if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
-        logging.error("Polling skipped because BOT_TOKEN is not set.")
-        return
     logging.info("Telegram polling thread started immediately.")
-    conflict_wait = 6
+    conflict_wait = 5
     while True:
         try:
             reset_webhook_cleanly()
             bot.infinity_polling(
-                timeout=15,
-                long_polling_timeout=10,
+                timeout=20,
+                long_polling_timeout=15,
                 skip_pending=False,
                 allowed_updates=[
                     "message",
                     "callback_query",
-                    "chat_member",
                     "my_chat_member",
                     "channel_post",
                     "chat_join_request",
                 ],
             )
-            conflict_wait = 6
+            conflict_wait = 5
         except ApiTelegramException as e:
             err_str = str(e)
             if "409" in err_str or "conflict" in err_str.lower():
@@ -3156,6 +3127,20 @@ def run_auto_system():
 
 
 if __name__ == "__main__":
+    reset_webhook_cleanly()
+    try:
+        bot.set_my_commands([
+            types.BotCommand("start", "Start & quick dashboard"),
+            types.BotCommand("gift", "Redeem a gift code for bonus coins"),
+            types.BotCommand("refer", "Get referral link & earn 50 coins"),
+            types.BotCommand("coins", "Check coin balance & plan"),
+            types.BotCommand("buycoins", "Buy coins via Bkash (100 = 10 Taka)"),
+            types.BotCommand("support", "Contact admin support"),
+            types.BotCommand("stats", "Show session report & accuracy"),
+        ])
+    except Exception as cmd_err:
+        logging.warning(f"Could not register slash commands: {cmd_err}")
+
     threading.Thread(target=start_web_server, daemon=True).start()
     threading.Thread(target=start_self_keepalive, daemon=True).start()
     threading.Thread(target=start_telegram_polling, daemon=True).start()
