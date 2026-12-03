@@ -22,12 +22,12 @@ SUPPORT_USERNAME = "@ONR_DARK_AI"
 GROUP_ID = "-1005451749892"
 
 SECRET_ADMIN_COMMAND = "/admnmahadi22110"
-CODE_VERSION = os.environ.get("BOT_CODE_VERSION", "v2026.12.04").strip()
+CODE_VERSION = os.environ.get("BOT_CODE_VERSION", "v2026.12.05-stable").strip()
 
 BKASH_NUMBER = "01750910080"
 NAGAD_NUMBER = "01750910080"
 COINS_PER_UNIT = 100
-BDT_PER_UNIT = 10.0  # 100 coins = 10 taka
+BDT_PER_UNIT = 10.0
 
 BRAND_BUTTON_TEXT = "NX DARK™ Wallet & Signal Hub"
 SIGNAL_REACTIONS_ENABLED = True
@@ -151,8 +151,8 @@ def get_bot_username():
         if me and getattr(me, "username", None):
             BOT_USERNAME_CACHE = str(me.username).strip().lstrip("@")
             return BOT_USERNAME_CACHE
-    except Exception as e:
-        logging.debug(f"get_bot_username error: {e}")
+    except Exception:
+        pass
     return "YourBotUsername"
 
 
@@ -173,11 +173,11 @@ def get_add_to_group_url():
 def react_to_message(chat_id, message_id, emoji=None):
     if not chat_id or not message_id:
         return
-    with state_lock:
-        if not SIGNAL_REACTIONS_ENABLED:
-            return
-        emo = emoji or SIGNAL_REACTION_EMOJI or "🔥"
     try:
+        with state_lock:
+            if not SIGNAL_REACTIONS_ENABLED:
+                return
+            emo = emoji or SIGNAL_REACTION_EMOJI or "🔥"
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/setMessageReaction"
         payload = {
             "chat_id": chat_id,
@@ -340,8 +340,8 @@ def edit_styled_message(chat_id, message_id, text, reply_markup=None, parse_mode
             data2 = resp2.json() if resp2.content else {}
             if data2.get("ok") or "message is not modified" in str(data2.get("description") or "").lower():
                 return True
-    except Exception as e:
-        logging.debug(f"edit_styled_message fallback to send: {e}")
+    except Exception:
+        pass
 
     return send_styled_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
 
@@ -728,34 +728,31 @@ save_persistent_state(make_backup=True)
 
 def broadcast_bot_updated_start_notice(force=False):
     global update_notice_sent_for_version
-    with state_lock:
-        if not force and update_notice_sent_for_version == CODE_VERSION:
-            return 0
-        recipients = [u for u in all_known_users if u not in banned_users]
-        update_notice_sent_for_version = CODE_VERSION
+    try:
+        with state_lock:
+            if not force and update_notice_sent_for_version == CODE_VERSION:
+                return 0
+            recipients = [u for u in all_known_users if u not in banned_users]
+            update_notice_sent_for_version = CODE_VERSION
 
-    save_persistent_state(make_backup=True)
-    sent_count = 0
-    notice_text = (
-        "<b>🔄✨ বট আপডেট করা হয়েছে! 🚀</b>\n\n"
-        f"• <b>Version:</b> <code>{esc(CODE_VERSION)}</code>\n\n"
-        "• 💼 আপনার ওয়ালেট ব্যালেন্স, কয়েন, সাবস্ক্রিপশন ও সব ডেটা সুরক্ষিত রাখা হয়েছে এবং নতুন ফিচার ও বাটন যুক্ত করা হয়েছে।\n\n"
-        "👉 দয়া করে <b>/start</b> লিখুন।"
-    )
-    for ru in recipients:
-        try:
-            ok = send_styled_message(
-                int(ru),
-                notice_text,
-                reply_markup=get_styled_reply_keyboard_dict(),
-                reaction_emoji="🔄",
-            )
-            if ok:
-                sent_count += 1
-        except Exception as e:
-            logging.debug(f"Update notice skip {ru}: {e}")
-    logging.info(f"Update notice ({CODE_VERSION}) sent to {sent_count}/{len(recipients)} users.")
-    return sent_count
+        save_persistent_state(make_backup=True)
+        sent_count = 0
+        notice_text = (
+            "<b>🔄✨ বট আপডেট করা হয়েছে! 🚀</b>\n\n"
+            f"• <b>Version:</b> <code>{esc(CODE_VERSION)}</code>\n\n"
+            "• 💼 আপনার ওয়ালেট ব্যালেন্স, কয়েন, সাবস্ক্রিপশন ও সব ডেটা সুরক্ষিত রাখা হয়েছে এবং নতুন ফিচার ও বাটন যুক্ত করা হয়েছে।\n\n"
+            "👉 দয়া করে <b>/start</b> লিখুন।"
+        )
+        for ru in recipients:
+            try:
+                if send_styled_message(int(ru), notice_text, reply_markup=get_styled_reply_keyboard_dict(), reaction_emoji="🔄"):
+                    sent_count += 1
+            except Exception:
+                pass
+        return sent_count
+    except Exception as e:
+        logging.warning(f"broadcast_bot_updated_start_notice safe guard: {e}")
+        return 0
 
 
 # ==========================================
@@ -904,21 +901,24 @@ def attach_channel_to_context(chat, actor=None, is_admin_status=True):
 
 def refresh_bot_channels_safe():
     checked = 0
-    with state_lock:
-        candidate_ids = list(dict.fromkeys(
-            list(bot_added_channels)
-            + list(managed_group_ids)
-            + [c for lst in user_owned_channels.values() for c in lst]
-        ))
+    try:
+        with state_lock:
+            candidate_ids = list(dict.fromkeys(
+                list(bot_added_channels)
+                + list(managed_group_ids)
+                + [c for lst in user_owned_channels.values() for c in lst]
+            ))
 
-    for cid in candidate_ids:
-        try:
-            chat_obj = bot.get_chat(cid)
-            if chat_obj:
-                attach_channel_to_context(chat_obj, actor=None, is_admin_status=True)
-                checked += 1
-        except Exception as e:
-            logging.debug(f"refresh_bot_channels_safe skip {cid}: {e}")
+        for cid in candidate_ids:
+            try:
+                chat_obj = bot.get_chat(cid)
+                if chat_obj:
+                    attach_channel_to_context(chat_obj, actor=None, is_admin_status=True)
+                    checked += 1
+            except Exception as e:
+                logging.debug(f"refresh_bot_channels_safe skip {cid}: {e}")
+    except Exception as e:
+        logging.warning(f"refresh_bot_channels_safe outer guard: {e}")
     return checked
 
 
@@ -926,47 +926,50 @@ def refresh_bot_channels_safe():
 # USER WALLET, SUBSCRIPTION & REFERRAL
 # ==========================================
 def register_user_identity(user):
-    if not user or not getattr(user, "id", None):
-        return
-    uid = int(user.id)
-    disp = format_user_display_name(user)
-    uname = (getattr(user, "username", None) or "").strip().lstrip("@")
-    changed = False
-    with state_lock:
-        if uid not in all_known_users:
-            all_known_users.add(uid)
-            changed = True
-        if user_display_names.get(uid) != disp:
-            user_display_names[uid] = disp
-            changed = True
-        if uname and user_usernames.get(uid) != uname:
-            user_usernames[uid] = uname
-            changed = True
-        if is_admin_user(user):
-            verified_private_users.add(uid)
-            admin_signal_chats.add(str(uid))
-            user_sub_active[uid] = True
-            user_sub_key[uid] = "pro_plan_unlimited"
-            user_sub_max_channels[uid] = 999999
-        if uid not in user_coins:
-            user_coins[uid] = 0
-            changed = True
-        if uid not in user_sub_active:
-            user_sub_active[uid] = False
-            changed = True
-        if uid not in user_refer_count:
-            user_refer_count[uid] = 0
-            changed = True
-        if uid not in user_owned_channels:
-            user_owned_channels[uid] = []
-            changed = True
-        if uid not in user_selected_channels:
-            user_selected_channels[uid] = []
-            changed = True
-        if _claim_unclaimed_for_user_locked(uid):
-            changed = True
-    if changed:
-        save_persistent_state()
+    try:
+        if not user or not getattr(user, "id", None):
+            return
+        uid = int(user.id)
+        disp = format_user_display_name(user)
+        uname = (getattr(user, "username", None) or "").strip().lstrip("@")
+        changed = False
+        with state_lock:
+            if uid not in all_known_users:
+                all_known_users.add(uid)
+                changed = True
+            if user_display_names.get(uid) != disp:
+                user_display_names[uid] = disp
+                changed = True
+            if uname and user_usernames.get(uid) != uname:
+                user_usernames[uid] = uname
+                changed = True
+            if is_admin_user(user):
+                verified_private_users.add(uid)
+                admin_signal_chats.add(str(uid))
+                user_sub_active[uid] = True
+                user_sub_key[uid] = "pro_plan_unlimited"
+                user_sub_max_channels[uid] = 999999
+            if uid not in user_coins:
+                user_coins[uid] = 0
+                changed = True
+            if uid not in user_sub_active:
+                user_sub_active[uid] = False
+                changed = True
+            if uid not in user_refer_count:
+                user_refer_count[uid] = 0
+                changed = True
+            if uid not in user_owned_channels:
+                user_owned_channels[uid] = []
+                changed = True
+            if uid not in user_selected_channels:
+                user_selected_channels[uid] = []
+                changed = True
+            if _claim_unclaimed_for_user_locked(uid):
+                changed = True
+        if changed:
+            save_persistent_state()
+    except Exception as e:
+        logging.warning(f"register_user_identity safe guard: {e}")
 
 
 def ensure_user_wallet(user_id):
@@ -1015,23 +1018,26 @@ def get_ban_info(user):
 
 
 def guard_not_banned(message_or_call, is_callback=False):
-    user_obj = message_or_call.from_user if message_or_call else None
-    ban_info = get_ban_info(user_obj)
-    if not ban_info:
-        return True
-
-    reason = ban_info.get("reason") or "Rule violation"
-    with state_lock:
-        sup_u = SUPPORT_USERNAME
-    ban_text = (
-        "<b>🚫 ACCOUNT SUSPENDED</b>\n\n"
-        f"• <b>User:</b> <code>{esc(format_user_display_name(user_obj))}</code>\n\n"
-        f"• <b>কারণ (Reason):</b> <code>{esc(reason)}</code>\n\n"
-        f"• <b>Support:</b> {esc(sup_u)} 💬"
-    )
     try:
+        user_obj = message_or_call.from_user if message_or_call else None
+        ban_info = get_ban_info(user_obj)
+        if not ban_info:
+            return True
+
+        reason = ban_info.get("reason") or "Rule violation"
+        with state_lock:
+            sup_u = SUPPORT_USERNAME
+        ban_text = (
+            "<b>🚫 ACCOUNT SUSPENDED</b>\n\n"
+            f"• <b>User:</b> <code>{esc(format_user_display_name(user_obj))}</code>\n\n"
+            f"• <b>কারণ (Reason):</b> <code>{esc(reason)}</code>\n\n"
+            f"• <b>Support:</b> {esc(sup_u)} 💬"
+        )
         if is_callback:
-            bot.answer_callback_query(message_or_call.id, f"🚫 Banned! Reason: {reason}", show_alert=True)
+            try:
+                bot.answer_callback_query(message_or_call.id, f"🚫 Banned! Reason: {reason}", show_alert=True)
+            except Exception:
+                pass
             if message_or_call.message:
                 edit_styled_message(message_or_call.message.chat.id, message_or_call.message.message_id, ban_text)
         else:
@@ -1190,7 +1196,7 @@ def _normalize_target_identifier(raw_target):
 
 
 def link_channel_or_group_manually(user_id, raw_target):
-    """Safely resolves channel/group ID, @username, or public t.me link without crashing."""
+    """Safely resolves channel/group ID, @username, or public t.me link; returns clear error without crashing."""
     try:
         uid = int(user_id)
         ensure_user_wallet(uid)
@@ -1216,15 +1222,15 @@ def link_channel_or_group_manually(user_id, raw_target):
             elif cid_str.startswith("@"):
                 return (
                     False,
-                    f"⚠️🚫 <b><code>{esc(cid_str)}</code> খুঁজে পাওয়া যায়নি বা অ্যাক্সেস নেই!</b>\n\n"
-                    f"• পাবলিক ইউজারনেম/লিংক ঠিক আছে কি না দেখুন, অথবা চ্যানেল/গ্রুপে বটকে <b>Admin</b> বানিয়ে <code>-100...</code> ID পাঠান।\n\n"
-                    f"<i>({esc(err_msg[:95])})</i>"
+                    f"⚠️🚫 <b><code>{esc(cid_str)}</code> ডিটেক্ট করা যায়নি (Error)!</b>\n\n"
+                    f"• চ্যানেল/গ্রুপের ইউজারনেম/লিংক সঠিক কি না দেখুন, অথবা সেখানে বটকে <b>Admin</b> বানিয়ে <code>-100...</code> ID পাঠান।\n\n"
+                    f"• <b>Error Detail:</b> <code>{esc(err_msg[:110])}</code>"
                 )
             else:
                 return (
                     False,
-                    f"⚠️🚫 <b><code>{esc(cid_str)}</code> যুক্ত করা যায়নি!</b>\n\n"
-                    f"<i>({esc(err_msg[:95])})</i>"
+                    f"⚠️🚫 <b><code>{esc(cid_str)}</code> যুক্ত করা যায়নি (Error)!</b>\n\n"
+                    f"• <b>Error Detail:</b> <code>{esc(err_msg[:110])}</code>"
                 )
 
         with state_lock:
@@ -1264,7 +1270,7 @@ def link_channel_or_group_manually(user_id, raw_target):
         )
     except Exception as e:
         logging.error(f"link_channel_or_group_manually error: {e}")
-        return False, f"⚠️ লিংক করার সময় একটি সমস্যা হয়েছে: <code>{esc(str(e)[:90])}</code>"
+        return False, f"⚠️🚫 <b>চ্যানেল লিংক এরর:</b> <code>{esc(str(e)[:110])}</code>"
 
 
 # ==========================================
@@ -1658,7 +1664,6 @@ def set_detected_channel(cid):
         with state_lock:
             if not detected_channel_id:
                 detected_channel_id = s
-                logging.info(f"Auto-detected channel ID: {detected_channel_id}")
 
 
 def get_effective_channel_id():
@@ -1705,8 +1710,7 @@ def verify_and_mark_channel_member(user_obj_or_id, allow_existing_member_fallbac
                     verified_private_users.add(uid)
                 save_persistent_state()
                 return True
-        except Exception as e:
-            logging.warning(f"Channel get_chat_member check for {uid} on {ch_id}: {e}")
+        except Exception:
             if allow_existing_member_fallback:
                 with state_lock:
                     verified_private_users.add(uid)
@@ -1804,7 +1808,7 @@ def send_single_short_welcome(chat_id, user_id, bonus_note=""):
         f"• <b>Wallet Balance:</b> <code>{esc(format_wallet_balance_text(coins))}</code> 💰\n\n"
         f"• <b>Active Plan:</b> <code>{esc(sub_lbl)}</code> 👑\n\n"
         f"• <b>Total Refers:</b> <code>{refs}</code> 🤝\n\n"
-        "• <b>সহজ নিয়ম:</b> <b>📺 MY CHANNELS</b> চেপে চ্যানেল বা গ্রুপ যুক্ত করুন (অথবা <code>-100...</code> ID / <code>@username</code> দিন), সিলেক্ট করুন, তারপর <b>🚀 START PREDICTION</b> চাপুন।\n\n"
+        "• <b>সহজ নিয়ম:</b> <b>📺 MY CHANNELS</b> চেপে চ্যানেল বা গ্রুপ যুক্ত করুন (অথবা <code>-100...</code> ID / <code>@username</code> / লিংক দিন), সিলেক্ট করুন, তারপর <b>🚀 START PREDICTION</b> চাপুন।\n\n"
         f"• <b>Coin Rate:</b> <code>{c_u} Coins = {b_u:g} ৳</code> 💱\n\n"
         f"• <b>bKash:</b> <code>{esc(bk)}</code>  |  <b>Nagad:</b> <code>{esc(ng)}</code> 📲\n\n"
         f"• <b>Gift Wallet:</b> /gift 🎁  |  <b>Refer:</b> <code>+{ref_b}</code>/ref\n\n"
@@ -2667,165 +2671,180 @@ def send_instant_signal_to_subscriber_channel(cid, plan_title="Pro Wallet Pass")
 
 def broadcast_paid_and_admin_signals(target_issue_str, prediction, conf_pct, m_tag):
     global total_signals, owner_free_signals_today, free_signal_active_counted
-    with state_lock:
-        _sync_daily_free_counter_locked()
-        engine_on = bool(admin_signal_broadcast_enabled)
+    try:
+        with state_lock:
+            _sync_daily_free_counter_locked()
+            engine_on = bool(admin_signal_broadcast_enabled)
 
-        active_grps = _get_active_groups_locked() if engine_on else []
-        sub_channels = _get_running_subscriber_channels_locked()
-        free_on = engine_on and bool(free_signal_mode_enabled) and (not _is_free_target_reached_locked())
+            active_grps = _get_active_groups_locked() if engine_on else []
+            sub_channels = _get_running_subscriber_channels_locked()
+            free_on = engine_on and bool(free_signal_mode_enabled) and (not _is_free_target_reached_locked())
 
-        free_users = []
-        if free_on:
-            free_users = [
-                uid for uid in all_known_users
-                if uid not in banned_users
-                and not is_admin_user(
-                    type("U", (), {"id": uid, "username": user_usernames.get(uid, "")})(),
-                    username_override=user_usernames.get(uid, ""),
-                )
-            ]
+            free_users = []
+            if free_on:
+                free_users = [
+                    uid for uid in all_known_users
+                    if uid not in banned_users
+                    and not is_admin_user(
+                        type("U", (), {"id": uid, "username": user_usernames.get(uid, "")})(),
+                        username_override=user_usernames.get(uid, ""),
+                    )
+                ]
 
-        if not active_grps and not sub_channels and not free_users:
-            return
+            if not active_grps and not sub_channels and not free_users:
+                return
 
-        total_signals += 1
-        sig_num = total_signals
+            total_signals += 1
+            sig_num = total_signals
 
-        cur_free_today = None
-        free_target_str = None
-        if free_on and free_users:
-            owner_free_signals_today += 1
-            free_signal_active_counted = True
-            cur_free_today = owner_free_signals_today
-            if free_signal_target_wins:
-                free_target_str = f"{free_signal_wins_today}/{free_signal_target_wins} WIN"
+            cur_free_today = None
+            free_target_str = None
+            if free_on and free_users:
+                owner_free_signals_today += 1
+                free_signal_active_counted = True
+                cur_free_today = owner_free_signals_today
+                if free_signal_target_wins:
+                    free_target_str = f"{free_signal_wins_today}/{free_signal_target_wins} WIN"
 
-        grp_payload = []
-        for gid in active_grps:
-            s = _ensure_group_session_locked(gid)
-            s["signals_sent"] = s.get("signals_sent", 0) + 1
-            s["active_signal_counted"] = True
-            t_win = s.get("target_wins")
-            w_cnt = s.get("wins", 0)
-            prog = f"{w_cnt}/{t_win} WIN" if t_win else None
-            grp_payload.append((gid, s["signals_sent"], prog))
+            grp_payload = []
+            for gid in active_grps:
+                s = _ensure_group_session_locked(gid)
+                s["signals_sent"] = s.get("signals_sent", 0) + 1
+                s["active_signal_counted"] = True
+                t_win = s.get("target_wins")
+                w_cnt = s.get("wins", 0)
+                prog = f"{w_cnt}/{t_win} WIN" if t_win else None
+                grp_payload.append((gid, s["signals_sent"], prog))
 
-    for gid, g_sig_num, prog in grp_payload:
-        send_signal_to_chat(gid, target_issue_str, prediction, g_sig_num, conf_pct, m_tag, grp_progress=prog)
+        for gid, g_sig_num, prog in grp_payload:
+            try:
+                send_signal_to_chat(gid, target_issue_str, prediction, g_sig_num, conf_pct, m_tag, grp_progress=prog)
+            except Exception:
+                pass
 
-    for ch_id, p_title in sub_channels:
-        send_signal_to_chat(ch_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, plan_label=p_title)
+        for ch_id, p_title in sub_channels:
+            try:
+                send_signal_to_chat(ch_id, target_issue_str, prediction, sig_num, conf_pct, m_tag, plan_label=p_title)
+            except Exception:
+                pass
 
-    if free_on and cur_free_today is not None:
-        for uid in free_users:
-            send_signal_to_chat(
-                uid, target_issue_str, prediction, sig_num, conf_pct, m_tag,
-                free_today_num=cur_free_today, free_target_str=free_target_str,
-            )
+        if free_on and cur_free_today is not None:
+            for uid in free_users:
+                try:
+                    send_signal_to_chat(
+                        uid, target_issue_str, prediction, sig_num, conf_pct, m_tag,
+                        free_today_num=cur_free_today, free_target_str=free_target_str,
+                    )
+                except Exception:
+                    pass
+    except Exception as e:
+        logging.error(f"broadcast_paid_and_admin_signals error: {e}")
 
 
 def broadcast_results_for_active_recipients(issue_str, is_win):
     global free_signal_wins_today, free_signal_losses_today
     global free_signal_active_counted, free_signal_target_achieved_notified, free_signal_mode_enabled
 
-    completed_reports = []
-    free_done_report = None
+    try:
+        completed_reports = []
+        free_done_report = None
 
-    with state_lock:
-        _sync_daily_free_counter_locked()
-        engine_on = bool(admin_signal_broadcast_enabled)
-        show_res = bool(SHOW_RESULT_MESSAGES)
+        with state_lock:
+            _sync_daily_free_counter_locked()
+            engine_on = bool(admin_signal_broadcast_enabled)
+            show_res = bool(SHOW_RESULT_MESSAGES)
 
-        active_grps = _get_active_groups_locked() if engine_on else []
-        sub_channels = _get_running_subscriber_channels_locked()
-        free_on = engine_on and bool(free_signal_mode_enabled)
+            active_grps = _get_active_groups_locked() if engine_on else []
+            sub_channels = _get_running_subscriber_channels_locked()
+            free_on = engine_on and bool(free_signal_mode_enabled)
 
-        free_users = []
-        if free_on:
-            free_users = [
-                uid for uid in all_known_users
-                if uid not in banned_users
-                and not is_admin_user(
-                    type("U", (), {"id": uid, "username": user_usernames.get(uid, "")})(),
-                    username_override=user_usernames.get(uid, ""),
-                )
-            ]
+            free_users = []
+            if free_on:
+                free_users = [
+                    uid for uid in all_known_users
+                    if uid not in banned_users
+                    and not is_admin_user(
+                        type("U", (), {"id": uid, "username": user_usernames.get(uid, "")})(),
+                        username_override=user_usernames.get(uid, ""),
+                    )
+                ]
 
-        if free_signal_active_counted:
-            free_signal_active_counted = False
-            if is_win:
-                free_signal_wins_today += 1
-            else:
-                free_signal_losses_today += 1
+            if free_signal_active_counted:
+                free_signal_active_counted = False
+                if is_win:
+                    free_signal_wins_today += 1
+                else:
+                    free_signal_losses_today += 1
 
-            if (
-                free_signal_target_wins is not None
-                and int(free_signal_wins_today) >= int(free_signal_target_wins)
-                and not free_signal_target_achieved_notified
-            ):
-                free_signal_target_achieved_notified = True
-                free_signal_mode_enabled = False
-                free_done_report = build_free_target_completed_report(
-                    free_signal_target_wins, free_signal_wins_today,
-                    free_signal_losses_today, owner_free_signals_today,
-                )
+                if (
+                    free_signal_target_wins is not None
+                    and int(free_signal_wins_today) >= int(free_signal_target_wins)
+                    and not free_signal_target_achieved_notified
+                ):
+                    free_signal_target_achieved_notified = True
+                    free_signal_mode_enabled = False
+                    free_done_report = build_free_target_completed_report(
+                        free_signal_target_wins, free_signal_wins_today,
+                        free_signal_losses_today, owner_free_signals_today,
+                    )
 
-        grp_updates = []
-        for gid in active_grps:
-            s = _ensure_group_session_locked(gid)
-            if not s.get("active_signal_counted", False):
-                continue
-            s["active_signal_counted"] = False
-            if is_win:
-                s["wins"] = s.get("wins", 0) + 1
-                s["current_loss_step"] = 0
-            else:
-                s["losses"] = s.get("losses", 0) + 1
-                next_step = s.get("current_loss_step", 0) + 1
-                s["current_loss_step"] = next_step
-                if next_step > s.get("max_loss_step", 0):
-                    s["max_loss_step"] = next_step
+            grp_updates = []
+            for gid in active_grps:
+                s = _ensure_group_session_locked(gid)
+                if not s.get("active_signal_counted", False):
+                    continue
+                s["active_signal_counted"] = False
+                if is_win:
+                    s["wins"] = s.get("wins", 0) + 1
+                    s["current_loss_step"] = 0
+                else:
+                    s["losses"] = s.get("losses", 0) + 1
+                    next_step = s.get("current_loss_step", 0) + 1
+                    s["current_loss_step"] = next_step
+                    if next_step > s.get("max_loss_step", 0):
+                        s["max_loss_step"] = next_step
 
-            t_win = s.get("target_wins")
-            reached = bool(t_win is not None and int(t_win) > 0 and s["wins"] >= int(t_win))
-            if reached:
-                s["status"] = "ACHIEVED"
-                snap = dict(s)
-                completed_reports.append((gid, snap))
-            grp_updates.append((gid, reached))
+                t_win = s.get("target_wins")
+                reached = bool(t_win is not None and int(t_win) > 0 and s["wins"] >= int(t_win))
+                if reached:
+                    s["status"] = "ACHIEVED"
+                    snap = dict(s)
+                    completed_reports.append((gid, snap))
+                grp_updates.append((gid, reached))
 
-    short_msg = build_short_result_text(issue_str, is_win)
-    res_emoji = "🏆" if is_win else "💔"
+        short_msg = build_short_result_text(issue_str, is_win)
+        res_emoji = "🏆" if is_win else "💔"
 
-    if show_res:
-        for gid, _ in grp_updates:
-            _safe_send_message(gid, short_msg, reaction_emoji=res_emoji)
+        if show_res:
+            for gid, _ in grp_updates:
+                _safe_send_message(gid, short_msg, reaction_emoji=res_emoji)
 
-    for gid, snap in completed_reports:
-        rep_text = build_group_target_completed_report(gid, snap)
-        _safe_send_message(gid, rep_text, reaction_emoji="🏆")
-        for aid in ADMIN_IDS:
-            _safe_send_message(str(aid), rep_text)
+        for gid, snap in completed_reports:
+            rep_text = build_group_target_completed_report(gid, snap)
+            _safe_send_message(gid, rep_text, reaction_emoji="🏆")
+            for aid in ADMIN_IDS:
+                _safe_send_message(str(aid), rep_text)
 
-    if show_res:
-        for ch_id, _ in sub_channels:
-            _safe_send_message(ch_id, short_msg, reaction_emoji=res_emoji)
+        if show_res:
+            for ch_id, _ in sub_channels:
+                _safe_send_message(ch_id, short_msg, reaction_emoji=res_emoji)
 
-        if free_on:
-            for uid in free_users:
-                _safe_send_message(uid, short_msg, reaction_emoji=res_emoji)
+            if free_on:
+                for uid in free_users:
+                    _safe_send_message(uid, short_msg, reaction_emoji=res_emoji)
 
-    if free_done_report:
-        if free_on:
-            for uid in free_users:
-                _safe_send_message(uid, free_done_report)
-        for aid in ADMIN_IDS:
-            _safe_send_message(str(aid), free_done_report)
+        if free_done_report:
+            if free_on:
+                for uid in free_users:
+                    _safe_send_message(uid, free_done_report)
+            for aid in ADMIN_IDS:
+                _safe_send_message(str(aid), free_done_report)
+    except Exception as e:
+        logging.error(f"broadcast_results_for_active_recipients error: {e}")
 
 
 # ==========================================
-# HANDLERS
+# HANDLERS (ISOLATED PER-UPDATE SAFE)
 # ==========================================
 def _parse_referrer_from_start_text(text):
     if not text:
@@ -3752,7 +3771,6 @@ def handle_text_and_menu(message):
                     logging.warning(f"Could not forward coin request to admin {aid}: {adm_err}")
             return
 
-        # If user sends an ID, @username, or t.me link directly, try linking channel/group safely
         if txt.startswith("-100") or txt.startswith("@") or "t.me/" in txt.lower():
             if check_access_allowed(message, is_callback=False):
                 ok, res_msg = link_channel_or_group_manually(uid, txt)
@@ -3777,7 +3795,7 @@ def handle_text_and_menu(message):
         try:
             send_styled_message(
                 message.chat.id,
-                "⚠️✨ সাময়িক সমস্যা হয়েছিল, তবে বট সচল আছে! আবার চেষ্টা করুন। 🔄",
+                f"⚠️🚫 <b>ইনপুট প্রসেস করতে এরর হয়েছে:</b> <code>{esc(str(e)[:110])}</code>\n\nতবে বট একদম সচল আছে—আবার চেষ্টা করুন 🔄।",
                 reply_markup=get_styled_reply_keyboard_dict(),
             )
         except Exception:
@@ -3902,17 +3920,17 @@ def handle_callback_buttons(call):
     global free_signal_target_achieved_notified, ENABLE_PRIVATE_CHANNEL_LOCK
     global SIGNAL_REACTIONS_ENABLED, SHOW_RESULT_MESSAGES, forced_market_mode
 
-    user_obj = call.from_user
-    if not guard_not_banned(call, is_callback=True):
-        return
-
-    user_id = int(user_obj.id)
-    register_user_identity(user_obj)
-    chat = call.message.chat if call.message else None
-    msg_id = call.message.message_id if call.message else None
-    chat_id = chat.id if chat else user_id
-
     try:
+        user_obj = call.from_user
+        if not guard_not_banned(call, is_callback=True):
+            return
+
+        user_id = int(user_obj.id)
+        register_user_identity(user_obj)
+        chat = call.message.chat if call.message else None
+        msg_id = call.message.message_id if call.message else None
+        chat_id = chat.id if chat else user_id
+
         if call.data and (call.data.startswith("adm_app_") or call.data.startswith("adm_rej_")):
             if not is_admin_user(user_obj):
                 return
@@ -4448,7 +4466,7 @@ def handle_callback_buttons(call):
     except Exception as cb_err:
         logging.error(f"Callback error: {cb_err}")
         try:
-            bot.answer_callback_query(call.id, "⚠️ সাময়িক সমস্যা হয়েছে, আবার চেষ্টা করুন।", show_alert=False)
+            bot.answer_callback_query(call.id, f"⚠️ Error: {str(cb_err)[:80]}", show_alert=True)
         except Exception:
             pass
 
