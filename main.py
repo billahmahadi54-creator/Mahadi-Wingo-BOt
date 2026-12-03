@@ -1,231 +1,563 @@
 import os
+import re
+import sys
 import json
-import html
 import time
+import html
 import logging
 import threading
-from datetime import datetime, timezone, timedelta
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import requests
+from flask import Flask
 import telebot
 from telebot import types
 from telebot.apihelper import ApiTelegramException
 
 # ==========================================
-# CONFIGURATION
+# BASIC LOGGING & TIMEZONE SETUP
 # ==========================================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9070783363:AAFeb0--wqjNuknmZyZ1L-7Q6mybpsG-JkQ")
-ADMIN_ID = 5451749892
-ADMIN_IDS = {5451749892}
-ADMIN_USERNAMES = {"nx_drk_onr"}
 
-SUPPORT_USERNAME = "@ONR_DARK_AI"
-SUPPORT_PHONE = "01750910080"
-GROUP_ID = ""  # Set a real "-100..." group ID only if the bot is already a member of it
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+
+DHAKA_TZ = ZoneInfo("Asia/Dhaka")
+
+# ==========================================
+# CONFIGURATION & ENVIRONMENT VARIABLES
+# ==========================================
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8224570221:AAHr2W64pB7L68u09T5d4f1Q-114xT4_r70").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "5052988061"))
+ADMIN_IDS = {int(ADMIN_ID)}
+for _extra_aid in os.getenv("EXTRA_ADMIN_IDS", "").split(","):
+    if _extra_aid.strip().isdigit():
+        ADMIN_IDS.add(int(_extra_aid.strip()))
+
+API_URL = os.getenv(
+    "API_URL",
+    "https://api.bdg88zf.com/api/webapi/GetNoaverageEmerdList",
+).strip()
+
+CHECK_INTERVAL = max(3, int(os.getenv("CHECK_INTERVAL", "5")))
+PORT = int(os.getenv("PORT", "10000"))
+KEEPALIVE_URL = os.getenv("KEEPALIVE_URL", "").strip()
+STATE_FILE = os.getenv("STATE_FILE", "nx_drk_bot_state.json").strip()
 
 SECRET_ADMIN_COMMAND = "/admnmahadi22110"
+UPDATE_NOTIFY_TAG = "2026-11-19-v1"
 
-BKASH_NUMBER = "01750910080"
-NAGAD_NUMBER = "01750910080"
-COINS_PER_UNIT = 100
-BDT_PER_UNIT = 10.0  # 100 coins = 10 taka
+ENABLE_PRIVATE_CHANNEL_LOCK = True
+FORCE_CHANNEL_ID = os.getenv("FORCE_CHANNEL_ID", "").strip() or None
+FORCE_CHANNEL_URL = os.getenv("FORCE_CHANNEL_URL", "https://t.me/+KiTyaxnZGzs5NTNl").strip()
 
-DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_data.json")
-FREE_CHANNEL_LIMIT = 1
-DAILY_BONUS_COINS = 20
-REFERRAL_REWARD_COINS = 50
-SEND_RESTART_NOTICE = False  # Set True only when you intentionally want to notify all users on restart
+BKASH_NUMBER = os.getenv("BKASH_NUMBER", "017XXXXXXXX").strip()
+NAGAD_NUMBER = os.getenv("NAGAD_NUMBER", "018XXXXXXXX").strip()
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@ONR_DARK_AI").strip()
+SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "017XXXXXXXX").strip()
+
+COINS_PER_UNIT = max(1, int(os.getenv("COINS_PER_UNIT", "100")))
+BDT_PER_UNIT = max(0.01, float(os.getenv("BDT_PER_UNIT", "10")))
+FREE_CHANNEL_LIMIT = max(1, int(os.getenv("FREE_CHANNEL_LIMIT", "1")))
+DAILY_BONUS_COINS = max(0, int(os.getenv("DAILY_BONUS_COINS", "10")))
+REFERRAL_REWARD_COINS = max(0, int(os.getenv("REFERRAL_REWARD_COINS", "25")))
 
 SUBSCRIPTION_PLANS = {
     "pro": {
-        "key": "pro",
-        "name": "Pro",
-        "badge": "⚡",
+        "name": "Pro Plan",
         "price_coins": 100,
         "max_channels": 3,
-        "unlimited_signals": True,
+        "badge": "💎",
         "enabled": True,
-        "desc": "আনলিমিটেড সিগন্যাল এবং সর্বোচ্চ ৩টি চ্যানেল কানেক্ট সুবিধা",
+        "desc": "সর্বোচ্চ ৩টি চ্যানেল কানেক্ট ও লাইভ সিগন্যাল সাপোর্ট",
     },
     "pro_plan_two": {
-        "key": "pro_plan_two",
-        "name": "Pro Plan Two",
-        "badge": "🔥",
+        "name": "Pro Plus Plan",
         "price_coins": 180,
-        "max_channels": 5,
-        "unlimited_signals": True,
+        "max_channels": 6,
+        "badge": "⚡",
         "enabled": True,
-        "desc": "আনলিমিটেড সিগন্যাল এবং সর্বোচ্চ ৫টি চ্যানেল কানেক্ট সুবিধা",
+        "desc": "সর্বোচ্চ ৬টি চ্যানেল কানেক্ট ও দ্রুত সিগন্যাল ডেলিভারি",
     },
     "pro_plan_three": {
-        "key": "pro_plan_three",
-        "name": "Pro Plan Three",
+        "name": "VIP Studio Plan",
+        "price_coins": 300,
+        "max_channels": 12,
         "badge": "👑",
-        "price_coins": 260,
-        "max_channels": 8,
-        "unlimited_signals": True,
         "enabled": True,
-        "desc": "আনলিমিটেড সিগন্যাল এবং সর্বোচ্চ ৮টি চ্যানেল কানেক্ট সুবিধা",
+        "desc": "সর্বোচ্চ ১২টি চ্যানেল কানেক্ট ও অগ্রাধিকার সাপোর্ট",
     },
     "pro_plan_unlimited": {
-        "key": "pro_plan_unlimited",
-        "name": "Pro Plan Unlimited",
-        "badge": "♾️",
-        "price_coins": 400,
+        "name": "Unlimited Plan",
+        "price_coins": 500,
         "max_channels": 999999,
-        "unlimited_signals": True,
+        "badge": "🚀",
         "enabled": True,
-        "desc": "আনলিমিটেড সিগন্যাল এবং আনলিমিটেড চ্যানেল সুবিধা",
+        "desc": "আনলিমিটেড চ্যানেল কানেক্ট ও 24/7 ফুল অ্যাক্সেস",
     },
 }
 
-FORCE_CHANNEL_URL = "https://t.me/+KiTyaxnZGzs5NTNl"
-FORCE_CHANNEL_ID = ""
-ENABLE_PRIVATE_CHANNEL_LOCK = True
+# ==========================================
+# BOT, HTTP SESSION & FLASK SERVER
+# ==========================================
 
-DHAKA_TZ = timezone(timedelta(hours=6))
-API_URL = "https://sky-predictor-1012593186417.asia-southeast1.run.app/api/wingo-history-30s-100"
-CHECK_INTERVAL = 3
-
-logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-
-if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
-    raise RuntimeError("Set BOT_TOKEN in this file using a valid token from @BotFather.")
-
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=True, num_threads=8)
-BOT_USERNAME_CACHE = None
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=True)
 HTTP_SESSION = requests.Session()
+app = Flask(__name__)
+
+
+@app.route("/")
+def health_check():
+    return "200 OK - Mahadi NX DRK Predictor Bot is running 24/7!", 200
+
+
+@app.route("/health")
+def health_endpoint():
+    return {"status": "ok", "time": datetime.now(DHAKA_TZ).isoformat()}, 200
+
+
+def start_web_server():
+    try:
+        app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
+    except Exception as e:
+        logging.error(f"Flask server error: {e}")
+
+
+def start_self_keepalive():
+    if not KEEPALIVE_URL:
+        return
+    while True:
+        time.sleep(240)
+        try:
+            HTTP_SESSION.get(KEEPALIVE_URL, timeout=10)
+        except Exception as e:
+            logging.debug(f"Keepalive ping failed: {e}")
+
+
+# ==========================================
+# SHARED STATE & PERSISTENCE
+# ==========================================
+
+state_lock = threading.RLock()
+
+last_processed_issue = None
+target_issue = None
+pending_prediction = None
+pending_confidence = 75
+last_history_count = 0
+last_history_cache = []
+
+total_signals = 0
+total_wins = 0
+total_losses = 0
+current_win_streak = 0
+current_loss_streak = 0
+highest_win_streak = 0
+highest_loss_streak = 0
+recent_outcome_logs = []
+
+active_market_mode = "FLOW"
+forced_market_mode = "AUTO"
+last_market_tag = "Classic Flow"
+
+admin_signal_broadcast_enabled = True
+free_signal_mode_enabled = False
+free_signal_target_wins = None
+free_signal_wins_today = 0
+free_signal_losses_today = 0
+free_signal_active_counted = False
+free_signal_target_achieved_notified = False
+owner_free_signals_today = 0
+free_signal_counter_date = None
+
+admin_signal_chats = set()
+managed_group_ids = []
+group_target_sessions = {}
+
+detected_channel_id = None
+verified_private_users = set()
+join_requested_users = set()
+all_known_users = set()
+user_usernames = {}
+user_display_names = {}
+banned_users = {}
+
+bot_added_channels = set()
+channel_titles = {}
+channel_owner_map = {}
+user_owned_channels = {}
+user_channel_running = {}
+
+user_coins = {}
+user_sub_active = {}
+user_sub_key = {}
+user_sub_max_channels = {}
+user_refer_count = {}
+pending_referrer_of = {}
+rewarded_referrals = set()
+last_daily_bonus_date = {}
+gift_codes = {}
+
+coin_buy_sessions = {}
+pending_coin_requests = {}
+coin_req_counter = 1000
+
+waiting_gift_code_users = set()
+waiting_calc_users = set()
+transfer_coin_sessions = {}
+admin_input_sessions = {}
+notified_update_tags = set()
+bot_username_cache = None
 
 
 def esc(val):
-    return html.escape(str(val if val is not None else ""))
+    return html.escape(str(val or ""))
+
+
+def get_dhaka_now_str():
+    return datetime.now(DHAKA_TZ).strftime("%Y-%m-%d %I:%M:%S %p")
 
 
 def get_dhaka_date_str():
     return datetime.now(DHAKA_TZ).strftime("%Y-%m-%d")
 
 
-def get_dhaka_now_str():
-    return datetime.now(DHAKA_TZ).strftime("%d %b %Y, %I:%M:%S %p")
-
-
-def is_admin_user(user):
-    if user is None:
-        return False
-    uid = getattr(user, "id", None)
-    uname = (getattr(user, "username", None) or "").strip().lstrip("@").lower()
-    if uname and uname in ADMIN_USERNAMES:
-        return True
-    try:
-        if uid is not None and (int(uid) in ADMIN_IDS or int(uid) == int(ADMIN_ID)):
-            return True
-    except (ValueError, TypeError):
-        pass
-    return False
-
-
 def is_admin_id(uid):
     try:
-        i = int(uid)
-        if i in ADMIN_IDS or i == int(ADMIN_ID):
-            return True
-    except (ValueError, TypeError):
-        pass
-    with state_lock:
-        uname = (user_usernames.get(int(uid)) or "").strip().lstrip("@").lower()
-    return bool(uname and uname in ADMIN_USERNAMES)
-
-
-def format_user_display_name(user):
-    if not user:
-        return "বন্ধু"
-    first = (getattr(user, "first_name", None) or "").strip()
-    last = (getattr(user, "last_name", None) or "").strip()
-    username = (getattr(user, "username", None) or "").strip().lstrip("@")
-
-    full_name = f"{first} {last}".strip()
-    if username and full_name:
-        return f"@{username} ({full_name})"
-    if username:
-        return f"@{username}"
-    if full_name:
-        return full_name
-    return f"User {getattr(user, 'id', '')}".strip()
-
-
-def _send_reaction_async(chat_id, message_id, emoji):
-    try:
-        url = f"https://api.telegram.org/bot{BOT_TOKEN}/setMessageReaction"
-        payload = {
-            "chat_id": chat_id,
-            "message_id": int(message_id),
-            "reaction": [{"type": "emoji", "emoji": emoji}],
-            "is_big": True,
-        }
-        HTTP_SESSION.post(url, json=payload, timeout=3)
+        return int(uid) in ADMIN_IDS
     except Exception:
-        pass
+        return False
 
 
-def react_to_message(chat_id, message_id, emoji="🔥"):
-    if not chat_id or not message_id:
-        return
-    threading.Thread(
-        target=_send_reaction_async,
-        args=(chat_id, message_id, emoji),
-        daemon=True,
-    ).start()
+def is_admin_user(user_obj):
+    if not user_obj:
+        return False
+    return is_admin_id(getattr(user_obj, "id", None))
+
+
+def format_user_display_name(user_obj):
+    if not user_obj:
+        return "বন্ধু"
+    first = (getattr(user_obj, "first_name", "") or "").strip()
+    last = (getattr(user_obj, "last_name", "") or "").strip()
+    full = f"{first} {last}".strip()
+    if full:
+        return full
+    uname = (getattr(user_obj, "username", "") or "").strip()
+    if uname:
+        return f"@{uname}"
+    return f"User {getattr(user_obj, 'id', '')}"
 
 
 def get_bot_username():
-    global BOT_USERNAME_CACHE
-    if BOT_USERNAME_CACHE:
-        return BOT_USERNAME_CACHE
+    global bot_username_cache
+    if bot_username_cache:
+        return bot_username_cache
     try:
         me = bot.get_me()
         if me and getattr(me, "username", None):
-            BOT_USERNAME_CACHE = str(me.username).strip()
-            return BOT_USERNAME_CACHE
+            bot_username_cache = str(me.username).strip()
+            return bot_username_cache
     except Exception:
         pass
-    return "YourBotUsername"
+    return "nx_drk_predictor_bot"
 
 
-def reset_webhook_cleanly():
+def _ensure_group_session_locked(gid):
+    g = str(gid).strip()
+    if g not in group_target_sessions:
+        group_target_sessions[g] = {
+            "target_wins": None,
+            "wins": 0,
+            "losses": 0,
+            "signals_sent": 0,
+            "active_signal_counted": False,
+            "current_loss_step": 0,
+            "max_loss_step": 0,
+            "status": "RUNNING",
+        }
+    return group_target_sessions[g]
+
+
+def _sync_daily_free_counter_locked():
+    global free_signal_counter_date, owner_free_signals_today
+    global free_signal_wins_today, free_signal_losses_today
+    global free_signal_target_achieved_notified, free_signal_active_counted
+    today = get_dhaka_date_str()
+    if free_signal_counter_date != today:
+        free_signal_counter_date = today
+        owner_free_signals_today = 0
+        free_signal_wins_today = 0
+        free_signal_losses_today = 0
+        free_signal_active_counted = False
+        free_signal_target_achieved_notified = False
+
+
+def save_persistent_data_locked():
     try:
-        bot.delete_webhook(drop_pending_updates=False)
-    except Exception:
-        try:
-            bot.remove_webhook()
-        except Exception:
-            pass
+        payload = {
+            "total_signals": total_signals,
+            "total_wins": total_wins,
+            "total_losses": total_losses,
+            "current_win_streak": current_win_streak,
+            "current_loss_streak": current_loss_streak,
+            "highest_win_streak": highest_win_streak,
+            "highest_loss_streak": highest_loss_streak,
+            "recent_outcome_logs": recent_outcome_logs[-20:],
+            "forced_market_mode": forced_market_mode,
+            "admin_signal_broadcast_enabled": admin_signal_broadcast_enabled,
+            "free_signal_mode_enabled": free_signal_mode_enabled,
+            "free_signal_target_wins": free_signal_target_wins,
+            "free_signal_wins_today": free_signal_wins_today,
+            "free_signal_losses_today": free_signal_losses_today,
+            "owner_free_signals_today": owner_free_signals_today,
+            "free_signal_counter_date": free_signal_counter_date,
+            "bkash_number": BKASH_NUMBER,
+            "nagad_number": NAGAD_NUMBER,
+            "support_username": SUPPORT_USERNAME,
+            "support_phone": SUPPORT_PHONE,
+            "coins_per_unit": COINS_PER_UNIT,
+            "bdt_per_unit": BDT_PER_UNIT,
+            "free_channel_limit": FREE_CHANNEL_LIMIT,
+            "daily_bonus_coins": DAILY_BONUS_COINS,
+            "referral_reward_coins": REFERRAL_REWARD_COINS,
+            "subscription_plans": SUBSCRIPTION_PLANS,
+            "admin_signal_chats": list(admin_signal_chats),
+            "managed_group_ids": list(managed_group_ids),
+            "group_target_sessions": group_target_sessions,
+            "detected_channel_id": detected_channel_id,
+            "verified_private_users": list(verified_private_users),
+            "join_requested_users": list(join_requested_users),
+            "all_known_users": list(all_known_users),
+            "user_usernames": {str(k): v for k, v in user_usernames.items()},
+            "user_display_names": {str(k): v for k, v in user_display_names.items()},
+            "banned_users": {str(k): v for k, v in banned_users.items()},
+            "bot_added_channels": list(bot_added_channels),
+            "channel_titles": channel_titles,
+            "channel_owner_map": channel_owner_map,
+            "user_owned_channels": {str(k): list(v) for k, v in user_owned_channels.items()},
+            "user_channel_running": user_channel_running,
+            "user_coins": {str(k): int(v) for k, v in user_coins.items()},
+            "user_sub_active": {str(k): bool(v) for k, v in user_sub_active.items()},
+            "user_sub_key": {str(k): v for k, v in user_sub_key.items() if v},
+            "user_sub_max_channels": {str(k): int(v) for k, v in user_sub_max_channels.items()},
+            "user_refer_count": {str(k): int(v) for k, v in user_refer_count.items()},
+            "pending_referrer_of": {str(k): int(v) for k, v in pending_referrer_of.items()},
+            "rewarded_referrals": list(rewarded_referrals),
+            "last_daily_bonus_date": {str(k): v for k, v in last_daily_bonus_date.items()},
+            "gift_codes": {
+                code: {
+                    "bonus_coins": int(info.get("bonus_coins", 0)),
+                    "max_claims": int(info.get("max_claims", 1)),
+                    "claimed_by": list(info.get("claimed_by", set())),
+                }
+                for code, info in gift_codes.items()
+            },
+            "pending_coin_requests": pending_coin_requests,
+            "coin_req_counter": coin_req_counter,
+            "notified_update_tags": list(notified_update_tags),
+        }
+        tmp_path = f"{STATE_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception as e:
+        logging.warning(f"Failed saving persistent state: {e}")
 
 
-def setup_bot_commands():
+def load_persistent_data():
+    global total_signals, total_wins, total_losses, current_win_streak, current_loss_streak
+    global highest_win_streak, highest_loss_streak, recent_outcome_logs
+    global forced_market_mode, admin_signal_broadcast_enabled, free_signal_mode_enabled
+    global free_signal_target_wins, free_signal_wins_today, free_signal_losses_today
+    global owner_free_signals_today, free_signal_counter_date
+    global BKASH_NUMBER, NAGAD_NUMBER, SUPPORT_USERNAME, SUPPORT_PHONE
+    global COINS_PER_UNIT, BDT_PER_UNIT, FREE_CHANNEL_LIMIT, DAILY_BONUS_COINS, REFERRAL_REWARD_COINS
+    global detected_channel_id, coin_req_counter
+
+    if not os.path.exists(STATE_FILE):
+        with state_lock:
+            _sync_daily_free_counter_locked()
+            for aid in ADMIN_IDS:
+                all_known_users.add(int(aid))
+                user_display_names.setdefault(int(aid), f"Admin {aid}")
+                user_coins.setdefault(int(aid), 999999)
+                user_sub_active.setdefault(int(aid), True)
+                user_sub_key.setdefault(int(aid), "pro_plan_unlimited")
+                user_sub_max_channels.setdefault(int(aid), 999999)
+                user_owned_channels.setdefault(int(aid), [])
+                user_refer_count.setdefault(int(aid), 0)
+        return
+
     try:
-        bot.set_my_commands([
-            types.BotCommand("start", "বট শুরু করুন ও ড্যাশবোর্ড দেখুন"),
-            types.BotCommand("gift", "গিফট কোড ব্যবহার করে বোনাস কয়েন নিন"),
-            types.BotCommand("refer", "রেফার লিংক ও বোনাস দেখুন"),
-            types.BotCommand("coins", "কয়েন ব্যালেন্স ও প্ল্যান দেখুন"),
-            types.BotCommand("buycoins", "কয়েন কিনুন"),
-            types.BotCommand("support", "অ্যাডমিন সাপোর্ট তথ্য"),
-            types.BotCommand("stats", "সেশন রিপোর্ট ও অ্যাকুরেসি দেখুন"),
-        ])
-        logging.info("Public bot slash commands registered.")
-    except Exception as cmd_err:
-        logging.warning(f"Could not register slash commands: {cmd_err}")
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as e:
+        logging.warning(f"Could not load {STATE_FILE}: {e}")
+        return
 
+    with state_lock:
+        total_signals = int(data.get("total_signals", 0))
+        total_wins = int(data.get("total_wins", 0))
+        total_losses = int(data.get("total_losses", 0))
+        current_win_streak = int(data.get("current_win_streak", 0))
+        current_loss_streak = int(data.get("current_loss_streak", 0))
+        highest_win_streak = int(data.get("highest_win_streak", 0))
+        highest_loss_streak = int(data.get("highest_loss_streak", 0))
+        recent_outcome_logs = list(data.get("recent_outcome_logs", []))[-20:]
+
+        f_mode = str(data.get("forced_market_mode", "AUTO")).upper()
+        if f_mode in ("AUTO", "ZIGZAG", "TREND", "FLOW", "MARKOV"):
+            forced_market_mode = f_mode
+
+        admin_signal_broadcast_enabled = bool(data.get("admin_signal_broadcast_enabled", True))
+        free_signal_mode_enabled = bool(data.get("free_signal_mode_enabled", False))
+        free_signal_target_wins = data.get("free_signal_target_wins")
+        free_signal_wins_today = int(data.get("free_signal_wins_today", 0))
+        free_signal_losses_today = int(data.get("free_signal_losses_today", 0))
+        owner_free_signals_today = int(data.get("owner_free_signals_today", 0))
+        free_signal_counter_date = data.get("free_signal_counter_date")
+
+        if data.get("bkash_number"):
+            BKASH_NUMBER = str(data["bkash_number"]).strip()
+        if data.get("nagad_number"):
+            NAGAD_NUMBER = str(data["nagad_number"]).strip()
+        if data.get("support_username"):
+            SUPPORT_USERNAME = str(data["support_username"]).strip()
+        if data.get("support_phone"):
+            SUPPORT_PHONE = str(data["support_phone"]).strip()
+        if data.get("coins_per_unit"):
+            COINS_PER_UNIT = max(1, int(data["coins_per_unit"]))
+        if data.get("bdt_per_unit"):
+            BDT_PER_UNIT = max(0.01, float(data["bdt_per_unit"]))
+        if data.get("free_channel_limit"):
+            FREE_CHANNEL_LIMIT = max(1, int(data["free_channel_limit"]))
+        if data.get("daily_bonus_coins") is not None:
+            DAILY_BONUS_COINS = max(0, int(data["daily_bonus_coins"]))
+        if data.get("referral_reward_coins") is not None:
+            REFERRAL_REWARD_COINS = max(0, int(data["referral_reward_coins"]))
+
+        saved_plans = data.get("subscription_plans")
+        if isinstance(saved_plans, dict):
+            for p_key, p_val in saved_plans.items():
+                if p_key in SUBSCRIPTION_PLANS and isinstance(p_val, dict):
+                    if "price_coins" in p_val:
+                        SUBSCRIPTION_PLANS[p_key]["price_coins"] = max(1, int(p_val["price_coins"]))
+                    if "max_channels" in p_val:
+                        SUBSCRIPTION_PLANS[p_key]["max_channels"] = max(1, int(p_val["max_channels"]))
+                    if "enabled" in p_val:
+                        SUBSCRIPTION_PLANS[p_key]["enabled"] = bool(p_val["enabled"])
+
+        admin_signal_chats.update(str(x) for x in data.get("admin_signal_chats", []))
+        for g in data.get("managed_group_ids", []):
+            gs = str(g).strip()
+            if gs.startswith("-100") and gs not in managed_group_ids:
+                managed_group_ids.append(gs)
+
+        saved_gs = data.get("group_target_sessions", {})
+        if isinstance(saved_gs, dict):
+            for gk, gv in saved_gs.items():
+                if isinstance(gv, dict):
+                    s = _ensure_group_session_locked(gk)
+                    s.update(gv)
+
+        detected_channel_id = data.get("detected_channel_id")
+        verified_private_users.update(int(x) for x in data.get("verified_private_users", []) if str(x).isdigit())
+        join_requested_users.update(int(x) for x in data.get("join_requested_users", []) if str(x).isdigit())
+        all_known_users.update(int(x) for x in data.get("all_known_users", []) if str(x).isdigit())
+
+        for k, v in (data.get("user_usernames") or {}).items():
+            if str(k).isdigit() and v:
+                user_usernames[int(k)] = str(v).lstrip("@")
+
+        for k, v in (data.get("user_display_names") or {}).items():
+            if str(k).isdigit() and v:
+                user_display_names[int(k)] = str(v)
+
+        for k, v in (data.get("banned_users") or {}).items():
+            if str(k).isdigit() and isinstance(v, dict):
+                banned_users[int(k)] = dict(v)
+
+        bot_added_channels.update(str(x) for x in data.get("bot_added_channels", []))
+        channel_titles.update(data.get("channel_titles") or {})
+
+        for k, v in (data.get("channel_owner_map") or {}).items():
+            if str(v).isdigit():
+                channel_owner_map[str(k)] = int(v)
+
+        for k, v in (data.get("user_owned_channels") or {}).items():
+            if str(k).isdigit() and isinstance(v, list):
+                user_owned_channels[int(k)] = [str(c) for c in v]
+
+        for k, v in (data.get("user_channel_running") or {}).items():
+            user_channel_running[str(k)] = bool(v)
+
+        for k, v in (data.get("user_coins") or {}).items():
+            if str(k).isdigit():
+                user_coins[int(k)] = int(v)
+
+        for k, v in (data.get("user_sub_active") or {}).items():
+            if str(k).isdigit():
+                user_sub_active[int(k)] = bool(v)
+
+        for k, v in (data.get("user_sub_key") or {}).items():
+            if str(k).isdigit() and v in SUBSCRIPTION_PLANS:
+                user_sub_key[int(k)] = str(v)
+
+        for k, v in (data.get("user_sub_max_channels") or {}).items():
+            if str(k).isdigit():
+                user_sub_max_channels[int(k)] = int(v)
+
+        for k, v in (data.get("user_refer_count") or {}).items():
+            if str(k).isdigit():
+                user_refer_count[int(k)] = int(v)
+
+        for k, v in (data.get("pending_referrer_of") or {}).items():
+            if str(k).isdigit() and str(v).isdigit():
+                pending_referrer_of[int(k)] = int(v)
+
+        rewarded_referrals.update(int(x) for x in data.get("rewarded_referrals", []) if str(x).isdigit())
+
+        for k, v in (data.get("last_daily_bonus_date") or {}).items():
+            if str(k).isdigit() and v:
+                last_daily_bonus_date[int(k)] = str(v)
+
+        for code, info in (data.get("gift_codes") or {}).items():
+            if isinstance(info, dict):
+                gift_codes[str(code).upper()] = {
+                    "bonus_coins": int(info.get("bonus_coins", 0)),
+                    "max_claims": int(info.get("max_claims", 1)),
+                    "claimed_by": {int(x) for x in info.get("claimed_by", []) if str(x).isdigit()},
+                }
+
+        pending_coin_requests.update(data.get("pending_coin_requests") or {})
+        coin_req_counter = max(1000, int(data.get("coin_req_counter", 1000)))
+        notified_update_tags.update(str(x) for x in data.get("notified_update_tags", []))
+
+        _sync_daily_free_counter_locked()
+
+        for aid in ADMIN_IDS:
+            all_known_users.add(int(aid))
+            user_display_names.setdefault(int(aid), f"Admin {aid}")
+            user_coins.setdefault(int(aid), 999999)
+            user_sub_active.setdefault(int(aid), True)
+            user_sub_key.setdefault(int(aid), "pro_plan_unlimited")
+            user_sub_max_channels.setdefault(int(aid), 999999)
+            user_owned_channels.setdefault(int(aid), [])
+            user_refer_count.setdefault(int(aid), 0)
+
+
+load_persistent_data()
 
 # ==========================================
-# KEYBOARD & SAFE MESSAGE HELPERS
+# SAFE TELEGRAM HELPERS & MAIN REPLY KEYBOARD
 # ==========================================
 
 def get_main_reply_keyboard():
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.row(
         types.KeyboardButton("🚀 START PREDICTION"),
         types.KeyboardButton("🔴 STOP PREDICTION"),
@@ -276,442 +608,111 @@ def send_msg(chat_id, text, reply_markup=None, reply_to_message_id=None):
             parse_mode="HTML",
             reply_markup=reply_markup,
             reply_to_message_id=reply_to_message_id,
+            disable_web_page_preview=True,
         )
         return True
-    except ApiTelegramException as api_err:
-        err_s = str(api_err).lower()
-        if any(k in err_s for k in ("blocked", "deactivated", "chat not found", "kicked", "bot was kicked")):
-            return False
-        logging.warning(f"send_msg ApiTelegramException for {chat_id}: {api_err}")
+    except ApiTelegramException as e:
+        err_msg = str(e).lower()
+        if "blocked" in err_msg or "deactivated" in err_msg or "chat not found" in err_msg:
+            logging.warning(f"Cannot message chat {chat_id}: {e}")
+        else:
+            logging.error(f"Telegram send_message failed for {chat_id}: {e}")
         return False
     except Exception as e:
-        logging.warning(f"send_msg error for {chat_id}: {e}")
+        logging.error(f"Unexpected send_message error for {chat_id}: {e}")
         return False
 
 
-# ==========================================
-# WEB SERVER & 24/7 SELF-KEEPALIVE
-# ==========================================
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write("Mahadi NX DRK Predictor Bot is running 24/7!".encode("utf-8"))
-
-    def log_message(self, format, *args):
+def react_to_message(chat_id, message_id, emoji="🔥"):
+    if not message_id:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/setMessageReaction"
+        payload = {
+            "chat_id": chat_id,
+            "message_id": int(message_id),
+            "reaction": [{"type": "emoji", "emoji": emoji}],
+            "is_big": False,
+        }
+        HTTP_SESSION.post(url, json=payload, timeout=5)
+    except Exception:
         pass
 
 
-def start_web_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    logging.info(f"Health-check web server running on port {port}")
-    server.serve_forever()
-
-
-def start_self_keepalive():
-    port = int(os.environ.get("PORT", 10000))
-    external_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
-    target_url = f"{external_url}/" if external_url else f"http://127.0.0.1:{port}/"
-    time.sleep(25)
-    while True:
-        try:
-            HTTP_SESSION.get(target_url, timeout=10)
-        except Exception:
-            try:
-                HTTP_SESSION.get(f"http://127.0.0.1:{port}/", timeout=5)
-            except Exception:
-                pass
-        time.sleep(240)
-
-
-# ==========================================
-# GLOBAL STATE, PERSISTENCE & CONFIG SYNC
-# ==========================================
-state_lock = threading.Lock()
-last_processed_issue = None
-last_history_count = 0
-last_history_cache = []
-recent_outcome_logs = []
-pending_prediction = None
-pending_confidence = 78
-target_issue = None
-
-detected_channel_id = str(FORCE_CHANNEL_ID).strip() if FORCE_CHANNEL_ID else ""
-
-forced_market_mode = "AUTO"
-active_market_mode = "AUTO"
-last_market_tag = "Smart Hybrid"
-
-total_signals = 0
-total_wins = 0
-total_losses = 0
-current_win_streak = 0
-current_loss_streak = 0
-highest_win_streak = 0
-highest_loss_streak = 0
-
-owner_free_signal_date = get_dhaka_date_str()
-owner_free_signals_today = 0
-free_signal_target_wins = None
-free_signal_wins_today = 0
-free_signal_losses_today = 0
-free_signal_active_counted = False
-free_signal_target_achieved_notified = False
-
-all_known_users = set()
-verified_private_users = set()
-join_requested_users = set()
-banned_users = {}
-
-for aid in ADMIN_IDS:
-    all_known_users.add(int(aid))
-    verified_private_users.add(int(aid))
-
-user_display_names = {}
-user_usernames = {}
-
-user_coins = {}
-user_sub_key = {}
-user_sub_active = {}
-user_sub_max_channels = {}
-user_owned_channels = {}
-channel_titles = {}
-user_channel_running = {}
-channel_owner_map = {}
-bot_added_channels = set()
-last_daily_bonus_date = {}
-
-pending_referrer_of = {}
-rewarded_referrals = set()
-user_refer_count = {}
-
-gift_codes = {
-    "NXDRK100": {"bonus_coins": 100, "max_claims": 50, "claimed_by": set()},
-}
-waiting_gift_code_users = set()
-waiting_calc_users = set()
-transfer_coin_sessions = {}
-
-coin_buy_sessions = {}
-pending_coin_requests = {}
-coin_req_counter = 0
-
-admin_input_sessions = {}
-
-admin_signal_broadcast_enabled = False
-free_signal_mode_enabled = False
-
-managed_group_ids = []
-admin_signal_chats = set()
-group_target_sessions = {}
-
-update_notice_sent_this_run = False
-
-
-def save_persistent_data_locked():
+def reset_webhook_cleanly():
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(DATA_FILE)), exist_ok=True)
-        payload = {
-            "SUPPORT_USERNAME": SUPPORT_USERNAME,
-            "SUPPORT_PHONE": SUPPORT_PHONE,
-            "BKASH_NUMBER": BKASH_NUMBER,
-            "NAGAD_NUMBER": NAGAD_NUMBER,
-            "COINS_PER_UNIT": COINS_PER_UNIT,
-            "BDT_PER_UNIT": BDT_PER_UNIT,
-            "FREE_CHANNEL_LIMIT": FREE_CHANNEL_LIMIT,
-            "DAILY_BONUS_COINS": DAILY_BONUS_COINS,
-            "REFERRAL_REWARD_COINS": REFERRAL_REWARD_COINS,
-            "SUBSCRIPTION_PLANS": SUBSCRIPTION_PLANS,
-            "coin_req_counter": int(coin_req_counter),
-            "all_known_users": sorted(int(x) for x in all_known_users),
-            "verified_private_users": sorted(int(x) for x in verified_private_users),
-            "join_requested_users": sorted(int(x) for x in join_requested_users),
-            "banned_users": {str(k): v for k, v in banned_users.items()},
-            "user_display_names": {str(k): v for k, v in user_display_names.items()},
-            "user_usernames": {str(k): v for k, v in user_usernames.items()},
-            "user_coins": {str(k): int(v) for k, v in user_coins.items()},
-            "last_daily_bonus_date": {str(k): str(v) for k, v in last_daily_bonus_date.items()},
-            "user_sub_key": {str(k): v for k, v in user_sub_key.items() if v is not None},
-            "user_sub_active": {str(k): bool(v) for k, v in user_sub_active.items()},
-            "user_sub_max_channels": {str(k): int(v) for k, v in user_sub_max_channels.items()},
-            "user_owned_channels": {str(k): list(v) for k, v in user_owned_channels.items()},
-            "channel_titles": dict(channel_titles),
-            "user_channel_running": {str(k): bool(v) for k, v in user_channel_running.items()},
-            "channel_owner_map": {str(k): int(v) for k, v in channel_owner_map.items()},
-            "bot_added_channels": sorted(str(x) for x in bot_added_channels),
-            "pending_referrer_of": {str(k): int(v) for k, v in pending_referrer_of.items()},
-            "rewarded_referrals": sorted(int(x) for x in rewarded_referrals),
-            "user_refer_count": {str(k): int(v) for k, v in user_refer_count.items()},
-            "gift_codes": {
-                code: {
-                    "bonus_coins": int(info.get("bonus_coins", 0)),
-                    "max_claims": int(info.get("max_claims", 1)),
-                    "claimed_by": sorted(int(u) for u in info.get("claimed_by", set())),
-                }
-                for code, info in gift_codes.items()
-            },
-            "managed_group_ids": list(managed_group_ids),
-            "group_target_sessions": group_target_sessions,
-            "admin_signal_broadcast_enabled": bool(admin_signal_broadcast_enabled),
-            "free_signal_mode_enabled": bool(free_signal_mode_enabled),
-            "forced_market_mode": str(forced_market_mode),
-            "recent_outcome_logs": list(recent_outcome_logs[-20:]),
-            "total_signals": int(total_signals),
-            "total_wins": int(total_wins),
-            "total_losses": int(total_losses),
-            "current_win_streak": int(current_win_streak),
-            "current_loss_streak": int(current_loss_streak),
-            "highest_win_streak": int(highest_win_streak),
-            "highest_loss_streak": int(highest_loss_streak),
-        }
-        tmp_path = f"{DATA_FILE}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, DATA_FILE)
+        bot.remove_webhook()
+        time.sleep(0.5)
+        logging.info("Webhook removed cleanly; polling mode active.")
     except Exception as e:
-        logging.warning(f"Failed saving persistent bot data: {e}")
+        logging.warning(f"remove_webhook warning: {e}")
 
 
-def load_persistent_data():
-    global SUPPORT_USERNAME, SUPPORT_PHONE, BKASH_NUMBER, NAGAD_NUMBER
-    global COINS_PER_UNIT, BDT_PER_UNIT, FREE_CHANNEL_LIMIT, DAILY_BONUS_COINS, REFERRAL_REWARD_COINS
-    global admin_signal_broadcast_enabled, free_signal_mode_enabled, forced_market_mode, recent_outcome_logs
-    global total_signals, total_wins, total_losses, coin_req_counter
-    global current_win_streak, current_loss_streak, highest_win_streak, highest_loss_streak
-
-    if not os.path.exists(DATA_FILE):
-        return
+def setup_bot_commands():
     try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return
-
-        with state_lock:
-            if data.get("SUPPORT_USERNAME"):
-                SUPPORT_USERNAME = str(data["SUPPORT_USERNAME"]).strip()
-            if data.get("SUPPORT_PHONE"):
-                SUPPORT_PHONE = str(data["SUPPORT_PHONE"]).strip()
-            if data.get("BKASH_NUMBER"):
-                BKASH_NUMBER = str(data["BKASH_NUMBER"]).strip()
-            if data.get("NAGAD_NUMBER"):
-                NAGAD_NUMBER = str(data["NAGAD_NUMBER"]).strip()
-            if data.get("COINS_PER_UNIT"):
-                COINS_PER_UNIT = int(data["COINS_PER_UNIT"])
-            if data.get("BDT_PER_UNIT"):
-                BDT_PER_UNIT = float(data["BDT_PER_UNIT"])
-            if data.get("FREE_CHANNEL_LIMIT"):
-                FREE_CHANNEL_LIMIT = int(data["FREE_CHANNEL_LIMIT"])
-            if data.get("DAILY_BONUS_COINS"):
-                DAILY_BONUS_COINS = int(data["DAILY_BONUS_COINS"])
-            if data.get("REFERRAL_REWARD_COINS"):
-                REFERRAL_REWARD_COINS = int(data["REFERRAL_REWARD_COINS"])
-            if "coin_req_counter" in data:
-                coin_req_counter = int(data["coin_req_counter"])
-
-            saved_plans = data.get("SUBSCRIPTION_PLANS")
-            if isinstance(saved_plans, dict):
-                for pk, pv in saved_plans.items():
-                    if pk in SUBSCRIPTION_PLANS and isinstance(pv, dict):
-                        if "price_coins" in pv:
-                            SUBSCRIPTION_PLANS[pk]["price_coins"] = int(pv["price_coins"])
-                        if "enabled" in pv:
-                            SUBSCRIPTION_PLANS[pk]["enabled"] = bool(pv["enabled"])
-                        if "max_channels" in pv:
-                            SUBSCRIPTION_PLANS[pk]["max_channels"] = int(pv["max_channels"])
-
-            for u in data.get("all_known_users", []):
-                all_known_users.add(int(u))
-            for u in data.get("verified_private_users", []):
-                verified_private_users.add(int(u))
-            for u in data.get("join_requested_users", []):
-                join_requested_users.add(int(u))
-
-            for k, v in (data.get("banned_users") or {}).items():
-                banned_users[int(k)] = v
-
-            for k, v in (data.get("user_display_names") or {}).items():
-                user_display_names[int(k)] = str(v)
-
-            for k, v in (data.get("user_usernames") or {}).items():
-                user_usernames[int(k)] = str(v)
-
-            for k, v in (data.get("user_coins") or {}).items():
-                user_coins[int(k)] = int(v)
-
-            for k, v in (data.get("last_daily_bonus_date") or {}).items():
-                last_daily_bonus_date[int(k)] = str(v)
-
-            for k, v in (data.get("user_sub_key") or {}).items():
-                user_sub_key[int(k)] = v
-
-            for k, v in (data.get("user_sub_active") or {}).items():
-                user_sub_active[int(k)] = bool(v)
-
-            for k, v in (data.get("user_sub_max_channels") or {}).items():
-                user_sub_max_channels[int(k)] = int(v)
-
-            for k, v in (data.get("user_owned_channels") or {}).items():
-                if isinstance(v, list):
-                    user_owned_channels[int(k)] = [str(c) for c in v]
-
-            for k, v in (data.get("channel_titles") or {}).items():
-                channel_titles[str(k)] = str(v)
-
-            for k, v in (data.get("user_channel_running") or {}).items():
-                user_channel_running[str(k)] = bool(v)
-
-            for k, v in (data.get("channel_owner_map") or {}).items():
-                channel_owner_map[str(k)] = int(v)
-
-            for c in data.get("bot_added_channels", []):
-                bot_added_channels.add(str(c))
-
-            for k, v in (data.get("pending_referrer_of") or {}).items():
-                pending_referrer_of[int(k)] = int(v)
-
-            for u in data.get("rewarded_referrals", []):
-                rewarded_referrals.add(int(u))
-
-            for k, v in (data.get("user_refer_count") or {}).items():
-                user_refer_count[int(k)] = int(v)
-
-            saved_gifts = data.get("gift_codes")
-            if isinstance(saved_gifts, dict):
-                for code, info in saved_gifts.items():
-                    if isinstance(info, dict):
-                        gift_codes[str(code).upper()] = {
-                            "bonus_coins": int(info.get("bonus_coins", 0)),
-                            "max_claims": int(info.get("max_claims", 1)),
-                            "claimed_by": {int(x) for x in info.get("claimed_by", [])},
-                        }
-
-            for g in data.get("managed_group_ids", []):
-                gs = str(g).strip()
-                if gs and gs not in managed_group_ids:
-                    managed_group_ids.append(gs)
-
-            for g, sess in (data.get("group_target_sessions") or {}).items():
-                if isinstance(sess, dict):
-                    group_target_sessions[str(g)] = sess
-
-            admin_signal_broadcast_enabled = bool(data.get("admin_signal_broadcast_enabled", False))
-            free_signal_mode_enabled = bool(data.get("free_signal_mode_enabled", False))
-            if data.get("forced_market_mode"):
-                forced_market_mode = str(data["forced_market_mode"]).upper()
-            if isinstance(data.get("recent_outcome_logs"), list):
-                recent_outcome_logs = list(data["recent_outcome_logs"][-20:])
-
-            total_signals = int(data.get("total_signals", 0))
-            total_wins = int(data.get("total_wins", 0))
-            total_losses = int(data.get("total_losses", 0))
-            current_win_streak = int(data.get("current_win_streak", 0))
-            current_loss_streak = int(data.get("current_loss_streak", 0))
-            highest_win_streak = int(data.get("highest_win_streak", 0))
-            highest_loss_streak = int(data.get("highest_loss_streak", 0))
-
-        logging.info(f"Loaded persistent data from {DATA_FILE} ({len(user_coins)} wallets).")
+        bot.set_my_commands([
+            types.BotCommand("start", "বট ড্যাশবোর্ড খুলুন"),
+            types.BotCommand("gift", "গিফট কোড রিডিম করুন"),
+            types.BotCommand("coins", "কয়েন ও প্ল্যান দেখুন"),
+            types.BotCommand("buycoins", "কয়েন কিনুন"),
+            types.BotCommand("refer", "রেফার লিংক ও বোনাস"),
+            types.BotCommand("stats", "সেশন রিপোর্ট দেখুন"),
+            types.BotCommand("support", "সাপোর্ট ও ওয়ালেট তথ্য"),
+        ])
     except Exception as e:
-        logging.warning(f"Failed loading persistent bot data: {e}")
-
-
-def _sync_daily_free_counter_locked():
-    global owner_free_signal_date, owner_free_signals_today
-    global free_signal_wins_today, free_signal_losses_today, free_signal_target_achieved_notified
-    today_str = get_dhaka_date_str()
-    if owner_free_signal_date != today_str:
-        owner_free_signal_date = today_str
-        owner_free_signals_today = 0
-        free_signal_wins_today = 0
-        free_signal_losses_today = 0
-        free_signal_target_achieved_notified = False
-
-
-def _ensure_group_session_locked(gid):
-    g = str(gid).strip()
-    if g not in group_target_sessions:
-        group_target_sessions[g] = {
-            "target_wins": None,
-            "wins": 0,
-            "losses": 0,
-            "signals_sent": 0,
-            "active_signal_counted": False,
-            "current_loss_step": 0,
-            "max_loss_step": 0,
-            "status": "RUNNING",
-        }
-    return group_target_sessions[g]
-
-
-if GROUP_ID and str(GROUP_ID).strip().startswith("-100"):
-    _gid0 = str(GROUP_ID).strip()
-    managed_group_ids.append(_gid0)
-    _ensure_group_session_locked(_gid0)
-
-for aid in ADMIN_IDS:
-    admin_signal_chats.add(str(aid).strip())
-
-load_persistent_data()
+        logging.debug(f"set_my_commands note: {e}")
 
 
 def send_restart_update_notification():
-    """Sends update/restart notice when SEND_RESTART_NOTICE is enabled."""
-    global update_notice_sent_this_run
-    if not SEND_RESTART_NOTICE:
-        return
     with state_lock:
-        if update_notice_sent_this_run:
+        if UPDATE_NOTIFY_TAG in notified_update_tags:
             return
-        update_notice_sent_this_run = True
-        recipients = [u for u in all_known_users if u not in banned_users]
+        recipients = {int(ADMIN_ID)} | set(int(x) for x in ADMIN_IDS)
+        for uid in all_known_users:
+            if uid not in banned_users:
+                recipients.add(int(uid))
+        notified_update_tags.add(UPDATE_NOTIFY_TAG)
+        save_persistent_data_locked()
 
-    if not recipients:
-        return
-
-    notice_text = (
-        "<b>বট আপডেট করা হয়েছে</b>\n\n"
-        "বট আপডেট করা হয়েছে, দয়া করে <b>/start</b> এ চাপ দিন।"
+    msg_text = (
+        "<b>বট আপডেট ও রিস্টার্ট সম্পন্ন</b>\n\n"
+        "বন্ধু, আমাদের বটটি নতুন আপডেটসহ পুনরায় চালু হয়েছে।\n"
+        "আপনার চ্যানেল, কয়েন ও প্ল্যানের তথ্য নিরাপদ আছে। নিচের মেনু বাটন থেকে সহজেই সব ফিচার ব্যবহার করতে পারবেন।"
     )
-
-    def _worker():
-        time.sleep(3)
-        sent = 0
-        for uid in recipients:
-            try:
-                if send_msg(uid, notice_text, reply_markup=get_main_reply_keyboard()):
-                    sent += 1
-                time.sleep(0.05)
-            except Exception:
-                pass
-        logging.info(f"Bot update notice sent to {sent} users.")
-
-    threading.Thread(target=_worker, daemon=True).start()
+    for uid in recipients:
+        send_msg(uid, msg_text, reply_markup=get_main_reply_keyboard())
 
 
-def register_user_identity(user):
-    if not user or not getattr(user, "id", None):
+# ==========================================
+# USER REGISTRY, WALLET, BAN & SUBSCRIPTION
+# ==========================================
+
+def register_user_identity(user_obj):
+    if not user_obj or getattr(user_obj, "is_bot", False):
         return
-    uid = int(user.id)
-    disp = format_user_display_name(user)
-    uname = (getattr(user, "username", None) or "").strip().lstrip("@")
+    uid = int(user_obj.id)
+    uname = (getattr(user_obj, "username", None) or "").strip().lstrip("@")
+    disp = format_user_display_name(user_obj)
+
     changed = False
     with state_lock:
         if uid not in all_known_users:
             all_known_users.add(uid)
             changed = True
-        if user_display_names.get(uid) != disp:
+        if uname:
+            if user_usernames.get(uid) != uname:
+                user_usernames[uid] = uname
+                changed = True
+        if disp and user_display_names.get(uid) != disp:
             user_display_names[uid] = disp
             changed = True
-        if uname and user_usernames.get(uid) != uname:
-            user_usernames[uid] = uname
-            changed = True
-        if is_admin_user(user):
-            verified_private_users.add(uid)
-            admin_signal_chats.add(str(uid))
-            user_sub_active[uid] = True
-            user_sub_key[uid] = "pro_plan_unlimited"
+        if is_admin_id(uid):
+            if not user_sub_active.get(uid):
+                user_sub_active[uid] = True
+                changed = True
+            if user_sub_key.get(uid) != "pro_plan_unlimited":
+                user_sub_key[uid] = "pro_plan_unlimited"
+                changed = True
             user_sub_max_channels[uid] = 999999
         if uid not in user_coins:
             user_coins[uid] = 0
@@ -1268,7 +1269,7 @@ def prompt_user_coin_transfer(chat_id, user_id):
 
 
 # ==========================================
-# CHANNEL VERIFY (SKIP IF ALREADY JOINED)
+# CHANNEL VERIFY (SAFE & NON-BLOCKING)
 # ==========================================
 
 def set_detected_channel(cid):
@@ -1374,11 +1375,14 @@ def check_access_allowed(message_or_call, is_callback=False):
             return True
         if verify_and_mark_channel_member(user_obj, allow_existing_member_fallback=False):
             return True
-        bot.answer_callback_query(
-            message_or_call.id,
-            "আগে চ্যানেলে জয়েন করে ভেরিফাই করুন!",
-            show_alert=True,
-        )
+        try:
+            bot.answer_callback_query(
+                message_or_call.id,
+                "আগে চ্যানেলে জয়েন করে ভেরিফাই করুন!",
+                show_alert=True,
+            )
+        except Exception:
+            pass
         send_lock_prompt(chat_id, user_name=format_user_display_name(user_obj))
         return False
     else:
@@ -1591,7 +1595,7 @@ def build_my_channels_text(user_id):
     else:
         lines.append(
             "এখনো কোনো চ্যানেল যুক্ত হয়নি বন্ধু।\n\n"
-            "আপনার চ্যানেলের Administrators সেকশনে গিয়ে এই বটটিকে Admin হিসেবে অ্যাড করুন, অটো-কানেক্ট হয়ে যাবে।"
+            "আপনার চ্যানেলের Administrators সেকশনে গিয়ে এই বটটিকে Admin অ্যাড করুন, অটো-কানেক্ট হয়ে যাবে।"
         )
 
     if is_admin_id(user_id) and grp_list:
@@ -2516,57 +2520,61 @@ def _parse_referrer_from_start_text(text):
 
 @bot.message_handler(commands=["start"])
 def handle_start_command(message):
-    user_obj = message.from_user
-    if not guard_not_banned(message, is_callback=False):
-        return
+    try:
+        user_obj = message.from_user
+        if not guard_not_banned(message, is_callback=False):
+            return
 
-    uid = int(user_obj.id) if user_obj else int(message.chat.id)
-    is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
-    register_user_identity(user_obj)
-    react_to_message(message.chat.id, message.message_id, "🎉")
+        uid = int(user_obj.id) if user_obj else int(message.chat.id)
+        is_group = bool(message.chat and message.chat.type in ("group", "supergroup", "channel"))
+        register_user_identity(user_obj)
+        react_to_message(message.chat.id, message.message_id, "🎉")
 
-    if is_group:
-        cid_str = str(message.chat.id).strip()
-        ch_title = getattr(message.chat, "title", None) or cid_str
-        if cid_str.startswith("-100"):
+        if is_group:
+            cid_str = str(message.chat.id).strip()
+            ch_title = getattr(message.chat, "title", None) or cid_str
+            if cid_str.startswith("-100"):
+                if is_admin_user(user_obj):
+                    with state_lock:
+                        bot_added_channels.add(cid_str)
+                        channel_titles[cid_str] = ch_title
+                        if cid_str not in managed_group_ids:
+                            managed_group_ids.append(cid_str)
+                        _ensure_group_session_locked(cid_str)
+                        save_persistent_data_locked()
+                else:
+                    owner_uid = _resolve_channel_owner_from_chat(cid_str, user_obj)
+                    if owner_uid:
+                        attach_channel_to_owner(cid_str, ch_title, owner_uid)
             if is_admin_user(user_obj):
+                send_msg(
+                    message.chat.id,
+                    f"স্বাগতম অ্যাডমিন <b>{esc(format_user_display_name(user_obj))}</b>!\n\nচ্যানেল/গ্রুপ <b>{esc(ch_title)}</b> যুক্ত হয়েছে।",
+                    reply_to_message_id=message.message_id,
+                )
+            return
+
+        if user_obj:
+            ref_from = _parse_referrer_from_start_text(message.text or "")
+            if ref_from and int(ref_from) != int(uid):
+                ensure_user_wallet(ref_from)
                 with state_lock:
-                    bot_added_channels.add(cid_str)
-                    channel_titles[cid_str] = ch_title
-                    if cid_str not in managed_group_ids:
-                        managed_group_ids.append(cid_str)
-                    _ensure_group_session_locked(cid_str)
-                    save_persistent_data_locked()
-            else:
-                owner_uid = _resolve_channel_owner_from_chat(cid_str, user_obj)
-                if owner_uid:
-                    attach_channel_to_owner(cid_str, ch_title, owner_uid)
-        if is_admin_user(user_obj):
-            send_msg(
-                message.chat.id,
-                f"স্বাগতম অ্যাডমিন <b>{esc(format_user_display_name(user_obj))}</b>!\n\nচ্যানেল/গ্রুপ <b>{esc(ch_title)}</b> যুক্ত হয়েছে।",
-                reply_to_message_id=message.message_id,
-            )
-        return
+                    if int(uid) not in rewarded_referrals and int(uid) not in pending_referrer_of:
+                        pending_referrer_of[int(uid)] = int(ref_from)
+                        save_persistent_data_locked()
 
-    if user_obj:
-        ref_from = _parse_referrer_from_start_text(message.text or "")
-        if ref_from and int(ref_from) != int(uid):
-            ensure_user_wallet(ref_from)
+        if verify_and_mark_channel_member(user_obj, allow_existing_member_fallback=False):
+            got_bonus = credit_referral_if_eligible(uid) if user_obj else False
             with state_lock:
-                if int(uid) not in rewarded_referrals and int(uid) not in pending_referrer_of:
-                    pending_referrer_of[int(uid)] = int(ref_from)
-                    save_persistent_data_locked()
+                ref_b = int(REFERRAL_REWARD_COINS)
+            bonus_note = f" (<b>+{ref_b}</b> রেফার বোনাস যুক্ত হয়েছে)" if got_bonus else ""
+            send_single_short_welcome(message.chat.id, uid, bonus_note=bonus_note)
+            return
 
-    if verify_and_mark_channel_member(user_obj, allow_existing_member_fallback=False):
-        got_bonus = credit_referral_if_eligible(uid) if user_obj else False
-        with state_lock:
-            ref_b = int(REFERRAL_REWARD_COINS)
-        bonus_note = f" (<b>+{ref_b}</b> রেফার বোনাস যুক্ত হয়েছে)" if got_bonus else ""
-        send_single_short_welcome(message.chat.id, uid, bonus_note=bonus_note)
-        return
-
-    send_lock_prompt(message.chat.id, user_name=format_user_display_name(user_obj), reply_to_msg=message)
+        send_lock_prompt(message.chat.id, user_name=format_user_display_name(user_obj), reply_to_msg=message)
+    except Exception as e:
+        logging.error(f"handle_start_command error: {e}")
+        send_msg(message.chat.id, "স্বাগতম বন্ধু! আবার /start পাঠান।", reply_markup=get_main_reply_keyboard())
 
 
 @bot.message_handler(commands=["gift"])
@@ -4179,11 +4187,10 @@ def start_telegram_polling():
     conflict_wait = 5
     while True:
         try:
-            bot.polling(
-                non_stop=False,
+            bot.infinity_polling(
                 interval=1,
-                timeout=25,
-                long_polling_timeout=25,
+                timeout=20,
+                long_polling_timeout=20,
                 skip_pending=False,
                 allowed_updates=[
                     "message",
