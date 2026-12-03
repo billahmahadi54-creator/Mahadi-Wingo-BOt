@@ -2,8 +2,10 @@ import os
 import json
 import html
 import time
+import sqlite3
 import logging
 import threading
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
@@ -967,7 +969,7 @@ def attach_channel_to_context(chat, actor=None, is_admin_status=True):
         if is_admin_status and changed:
             send_styled_message(
                 cid_str,
-                f"✅ <b>Channel Connected</b>\n\n"
+                f"✅ <b>DRKNX Predictor Connected</b>\n\n"
                 f"• <b>Target:</b> <code>{esc(ch_title)}</code>\n"
                 f"• <b>Prediction:</b> <code>{'LIVE 🚀' if auto_pred_started else 'Ready'}</code>",
                 reaction_emoji="✅",
@@ -977,7 +979,7 @@ def attach_channel_to_context(chat, actor=None, is_admin_status=True):
             pred_status_line = "• <b>Prediction:</b> <code>🟢 LIVE (Auto-Started)</code>\n" if auto_pred_started else "• <b>Prediction:</b> <code>Ready (Plan দিয়ে চালু করুন)</code>\n"
             send_styled_message(
                 notify_actor_id,
-                f"🎉 <b>{kind_label} Verified &amp; Connected</b>\n\n"
+                f"🎉 <b>DRKNX Predictor — {kind_label} Verified</b>\n\n"
                 f"• <b>Name:</b> <code>{esc(ch_title)}</code>\n"
                 f"• <b>ID:</b> <code>{esc(cid_str)}</code>\n"
                 f"{pred_status_line}",
@@ -990,7 +992,7 @@ def attach_channel_to_context(chat, actor=None, is_admin_status=True):
             for aid in ADMIN_IDS:
                 send_styled_message(
                     int(aid),
-                    f"🎉 <b>{kind_label} Auto-Verified</b>\n\n"
+                    f"🎉 <b>DRKNX Predictor — {kind_label} Auto-Verified</b>\n\n"
                     f"• <b>Name:</b> <code>{esc(ch_title)}</code>\n"
                     f"• <b>ID:</b> <code>{esc(cid_str)}</code>",
                     reaction_emoji="🎉",
@@ -3883,6 +3885,13 @@ def handle_my_chat_member_update(update):
         if chat and chat.id:
             is_active_role = new_st in ("administrator", "member", "creator")
             attach_channel_to_context(chat, actor=actor, is_admin_status=is_active_role)
+            if getattr(chat, "type", "") == "channel" and actor and getattr(actor, "id", None):
+                drknx_process_channel_join_event(
+                    chat_id=int(chat.id),
+                    actor_id=int(actor.id),
+                    title=getattr(chat, "title", None) or "Unknown Channel",
+                    new_status=new_st,
+                )
     except Exception as e:
         logging.debug(f"my_chat_member_handler note: {e}")
 
@@ -4091,8 +4100,8 @@ def handle_callback_buttons(call):
                 hist = fetch_history()
                 if hist:
                     iss_n = get_next_issue_str(hist[-1][0])
-                    p_side, c_pct, m_t = analyze_patterns(hist)
-                    broadcast_paid_and_admin_signals(iss_n, p_side, c_pct, m_t)
+                    p_side, c_pct, m_tag = analyze_patterns(hist)
+                    broadcast_paid_and_admin_signals(iss_n, p_side, c_pct, m_tag)
                     bot.answer_callback_query(call.id, "⚡ Signal sent!")
                 else:
                     bot.answer_callback_query(call.id, "⚠️ API unavailable", show_alert=True)
@@ -4533,6 +4542,226 @@ def handle_callback_buttons(call):
 
 
 # ==========================================
+# DRKNX PREDICTOR CHANNEL DETECTOR (SQLITE)
+# ==========================================
+DRKNX_TOKEN = os.getenv("BOT_TOKEN", BOT_TOKEN)
+DRKNX_DB_PATH = os.getenv("DATABASE_PATH", "data/drknx_predictor.db")
+drknx_logger = logging.getLogger("DRKNX_PREDICTOR")
+drknx_db_lock = threading.Lock()
+
+
+def drknx_connect_db():
+    Path(DRKNX_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(DRKNX_DB_PATH, timeout=30)
+    con.execute("PRAGMA busy_timeout=30000")
+    return con
+
+
+def drknx_setup_database():
+    with drknx_db_lock:
+        with drknx_connect_db() as con:
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS channels (
+                    chat_id INTEGER PRIMARY KEY,
+                    owner_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+
+def drknx_register_channel(chat_id, owner_id, title, status):
+    with drknx_db_lock:
+        with drknx_connect_db() as con:
+            con.execute("""
+                INSERT OR IGNORE INTO channels
+                (chat_id, owner_id, title, status)
+                VALUES (?, ?, ?, ?)
+            """, (chat_id, owner_id, title, status))
+
+            existing = con.execute(
+                "SELECT owner_id FROM channels WHERE chat_id=?",
+                (chat_id,)
+            ).fetchone()
+
+            if existing and existing[0] == owner_id:
+                con.execute("""
+                    UPDATE channels
+                    SET title=?, status=?
+                    WHERE chat_id=? AND owner_id=?
+                """, (title, status, chat_id, owner_id))
+
+            return existing[0] if existing else None
+
+
+def drknx_get_channels(owner_id):
+    with drknx_db_lock:
+        with drknx_connect_db() as con:
+            return con.execute("""
+                SELECT chat_id, title, status
+                FROM channels
+                WHERE owner_id=?
+                ORDER BY added_at DESC
+            """, (owner_id,)).fetchall()
+
+
+def drknx_get_channel(chat_id):
+    with drknx_db_lock:
+        with drknx_connect_db() as con:
+            return con.execute("""
+                SELECT owner_id, title, status
+                FROM channels WHERE chat_id=?
+            """, (chat_id,)).fetchone()
+
+
+def drknx_delete_channel(chat_id):
+    with drknx_db_lock:
+        with drknx_connect_db() as con:
+            con.execute(
+                "DELETE FROM channels WHERE chat_id=?",
+                (chat_id,)
+            )
+
+
+def drknx_check_bot_permission(chat_id):
+    me = bot.get_me()
+    member = bot.get_chat_member(chat_id, me.id)
+    if getattr(member, "status", "") != "administrator":
+        return False, "Bot is not an administrator."
+    if not getattr(member, "can_post_messages", False):
+        return False, "Enable Post Messages permission."
+    return True, "Verified"
+
+
+def drknx_process_channel_join_event(chat_id, actor_id, title, new_status):
+    try:
+        drknx_setup_database()
+        drknx_logger.info(
+            "DRKNX PREDICTOR CHANNEL EVENT | ID=%s | STATUS=%s | ACTOR=%s",
+            chat_id,
+            new_status,
+            actor_id,
+        )
+        if new_status == "administrator":
+            permitted, reason = drknx_check_bot_permission(chat_id)
+            status = "ready" if permitted else "needs_permission"
+            owner = drknx_register_channel(chat_id, actor_id, title or "Unknown Channel", status)
+            if owner != actor_id:
+                send_styled_message(
+                    actor_id,
+                    "⚠️ This channel is already connected to another DRKNX Predictor account.\n"
+                    "Contact the existing owner if access needs to be transferred.",
+                )
+                return
+            if permitted:
+                result = (
+                    "🎉 YOUR CHANNEL ADDED TO DRKNX PREDICTOR!\n\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    f"📢 CHANNEL: {esc(title)}\n"
+                    f"🆔 ID: <code>{chat_id}</code>\n"
+                    "🟢 STATUS: CONNECTED\n"
+                    "✅ ADMIN: VERIFIED\n"
+                    "✅ POST PERMISSION: ENABLED\n"
+                    "━━━━━━━━━━━━━━━━━━\n\n"
+                    "Your channel is ready for DRKNX Predictor!"
+                )
+            else:
+                result = (
+                    "⚠️ DRKNX PREDICTOR CHANNEL DETECTED!\n\n"
+                    f"📢 CHANNEL: {esc(title)}\n"
+                    f"🆔 ID: <code>{chat_id}</code>\n"
+                    "🟡 STATUS: ACTION REQUIRED\n\n"
+                    f"Problem: {esc(reason)}\n\n"
+                    "Enable Post Messages permission for DRKNX Predictor."
+                )
+            send_styled_message(actor_id, result)
+        elif new_status in ("left", "kicked"):
+            drknx_delete_channel(chat_id)
+            drknx_logger.info("DRKNX PREDICTOR CHANNEL REMOVED: %s", chat_id)
+    except Exception as e:
+        drknx_logger.warning(f"DRKNX channel event error for {chat_id}: {e}")
+
+
+@bot.message_handler(commands=["drknx_claim"])
+def handle_drknx_claim(message):
+    try:
+        drknx_setup_database()
+        parts = (message.text or "").strip().split()
+        if len(parts) < 2:
+            send_styled_message(message.chat.id, "Usage:\n<code>/drknx_claim CHANNEL_ID</code>", reply_to_message_id=message.message_id)
+            return
+        channel_id = int(parts[1])
+        user_id = int(message.from_user.id)
+        u_mem = bot.get_chat_member(channel_id, user_id)
+        if getattr(u_mem, "status", "") not in ("administrator", "creator"):
+            send_styled_message(message.chat.id, "❌ You are not an administrator of this channel.", reply_to_message_id=message.message_id)
+            return
+        permitted, reason = drknx_check_bot_permission(channel_id)
+        ch_obj = bot.get_chat(channel_id)
+        ch_title = getattr(ch_obj, "title", None) or "Unknown Channel"
+        owner = drknx_register_channel(channel_id, user_id, ch_title, "ready" if permitted else "needs_permission")
+        if owner != user_id:
+            send_styled_message(message.chat.id, "⚠️ This channel is already registered to another DRKNX Predictor account.", reply_to_message_id=message.message_id)
+            return
+        if permitted:
+            send_styled_message(
+                message.chat.id,
+                f"🎉 YOUR CHANNEL ADDED TO DRKNX PREDICTOR!\n\n📢 Channel: {esc(ch_title)}\n🆔 ID: <code>{channel_id}</code>\n🟢 Status: CONNECTED\n✅ Posting Permission: VERIFIED",
+                reply_to_message_id=message.message_id,
+            )
+        else:
+            send_styled_message(message.chat.id, f"⚠️ Channel detected: {esc(ch_title)}\nPermission issue: {esc(reason)}", reply_to_message_id=message.message_id)
+    except Exception:
+        drknx_logger.exception("DRKNX CLAIM ERROR")
+        send_styled_message(message.chat.id, "❌ Verification failed. Check Channel ID, admin status and bot permissions.", reply_to_message_id=message.message_id)
+
+
+@bot.message_handler(commands=["drknx_channels"])
+def handle_drknx_channels(message):
+    try:
+        drknx_setup_database()
+        items = drknx_get_channels(int(message.from_user.id))
+        if not items:
+            send_styled_message(message.chat.id, "📭 NO DRKNX PREDICTOR CHANNEL CONNECTED\n\nAdd the bot as an administrator first.", reply_to_message_id=message.message_id)
+            return
+        lines = ["<b>📢 DRKNX PREDICTOR CHANNELS</b>\n"]
+        for chat_id, title, status in items:
+            label = "🟢 CONNECTED" if status == "ready" else "🟡 PERMISSION REQUIRED"
+            lines.append(f"• <b>{esc(title)}</b> — <code>{chat_id}</code> ({label})")
+        send_styled_message(message.chat.id, "\n".join(lines), reply_to_message_id=message.message_id)
+    except Exception:
+        drknx_logger.exception("DRKNX MYCHANNELS ERROR")
+
+
+@bot.message_handler(commands=["drknx_send"])
+def handle_drknx_send(message):
+    try:
+        drknx_setup_database()
+        raw = (message.text or "").split(maxsplit=1)
+        if len(raw) < 2 or "|" not in raw[1]:
+            send_styled_message(message.chat.id, "✉️ SEND NOTICE\n\nFormat:\n<code>/drknx_send CHANNEL_ID | Your notice</code>", reply_to_message_id=message.message_id)
+            return
+        ch_txt, notice_txt = raw[1].split("|", 1)
+        channel_id = int(ch_txt.strip())
+        notice_txt = notice_txt.strip()
+        if not notice_txt:
+            raise ValueError("Empty message")
+        record = drknx_get_channel(channel_id)
+        if not record or record[0] != int(message.from_user.id):
+            send_styled_message(message.chat.id, "❌ This channel does not belong to your DRKNX Predictor account.", reply_to_message_id=message.message_id)
+            return
+        permitted, reason = drknx_check_bot_permission(channel_id)
+        if not permitted:
+            send_styled_message(message.chat.id, f"❌ Cannot publish: {esc(reason)}", reply_to_message_id=message.message_id)
+            return
+        bot.send_message(channel_id, notice_txt)
+        send_styled_message(message.chat.id, "✅ NOTICE PUBLISHED SUCCESSFULLY via DRKNX Predictor!", reply_to_message_id=message.message_id)
+    except Exception as err:
+        send_styled_message(message.chat.id, f"❌ {esc(err)}\n\nFormat:\n<code>/drknx_send CHANNEL_ID | Your notice</code>", reply_to_message_id=message.message_id)
+
+
+# ==========================================
 # POLLING & 24/7 LOOP
 # ==========================================
 def _register_bot_commands_bg():
@@ -4663,6 +4892,7 @@ def run_auto_system():
 
 
 if __name__ == "__main__":
+    drknx_setup_database()
     reset_webhook_cleanly()
     threading.Thread(target=start_web_server, daemon=True).start()
     threading.Thread(target=start_self_keepalive, daemon=True).start()
