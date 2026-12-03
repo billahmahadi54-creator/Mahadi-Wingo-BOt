@@ -773,7 +773,6 @@ def attach_channel_to_context(chat, actor=None, is_admin_status=True):
                 if cid_str not in unclaimed_detected_channels:
                     unclaimed_detected_channels.append(cid_str)
                     changed = True
-                # If only one active non-admin subscriber exists, bind directly to them
                 active_subs = [
                     u for u, act in user_sub_active.items()
                     if act and not is_admin_user(
@@ -823,7 +822,7 @@ def attach_channel_to_context(chat, actor=None, is_admin_status=True):
                 f"✅ <b>{kind_label} Added Successful!</b>\n\n"
                 f"• <b>{kind_label}:</b> <code>{esc(ch_title)}</code>\n"
                 f"• <b>ID:</b> <code>{esc(cid_str)}</code>\n\n"
-                f"👉 এটি ডিটেক্ট করা হয়েছে। ইউজার তার <b>MY CHANNELS</b> থেকেও এটি যুক্ত/সিলেক্ট করতে পারবেন।",
+                f"👉 বট চ্যানেল/গ্রুপে অ্যাড ডিটেক্ট করেছে। ইউজার বা অ্যাডমিন <b>MY CHANNELS</b> থেকেও এটি সিলেক্ট করতে পারবেন।",
                 reaction_emoji="🎉",
             )
     return cid_str
@@ -1232,6 +1231,10 @@ def get_secret_admin_markup():
             [
                 {"text": "🟢 Engine ON", "callback_data": "sec_sig_on", "style": "success"},
                 {"text": "🔴 Engine OFF", "callback_data": "sec_sig_off", "style": "danger"},
+            ],
+            [
+                {"text": "🚀 Start All User Ch", "callback_data": "sec_start_all_user_ch", "style": "success"},
+                {"text": "🛑 Stop All User Ch", "callback_data": "sec_stop_all_user_ch", "style": "danger"},
             ],
             [
                 {"text": "🆓 Toggle Free Signal", "callback_data": "sec_toggle_free", "style": "primary"},
@@ -3547,6 +3550,36 @@ def handle_callback_buttons(call):
                 bot.answer_callback_query(call.id, "⬅️ Admin Panel")
                 edit_styled_message(chat_id, msg_id, build_secret_admin_panel_text(user_id), reply_markup=get_secret_admin_markup())
 
+            elif call.data == "sec_start_all_user_ch":
+                with state_lock:
+                    started_cids = []
+                    for cid, own_id in channel_owner_map.items():
+                        if user_sub_active.get(own_id, False) and own_id not in banned_users:
+                            user_channel_running[cid] = True
+                            started_cids.append(cid)
+                save_persistent_state()
+                bot.answer_callback_query(call.id, f"🚀 {len(started_cids)} channel/group started!")
+                edit_styled_message(
+                    chat_id,
+                    msg_id,
+                    f"🚀 <b>{len(started_cids)}টি সাবস্ক্রাইবার চ্যানেল/গ্রুপ চালু করা হয়েছে!</b>\n\n" + build_secret_admin_panel_text(user_id),
+                    reply_markup=get_secret_admin_markup(),
+                )
+
+            elif call.data == "sec_stop_all_user_ch":
+                with state_lock:
+                    stopped_cids = [cid for cid, r in user_channel_running.items() if r]
+                    for cid in stopped_cids:
+                        user_channel_running[cid] = False
+                save_persistent_state()
+                bot.answer_callback_query(call.id, f"🛑 {len(stopped_cids)} channel/group stopped!")
+                edit_styled_message(
+                    chat_id,
+                    msg_id,
+                    f"🛑 <b>{len(stopped_cids)}টি সাবস্ক্রাইবার চ্যানেল/গ্রুপ বন্ধ করা হয়েছে!</b>\n\n" + build_secret_admin_panel_text(user_id),
+                    reply_markup=get_secret_admin_markup(),
+                )
+
             elif call.data == "sec_bot_settings":
                 with state_lock:
                     admin_input_sessions.pop(user_id, None)
@@ -3927,6 +3960,21 @@ def handle_callback_buttons(call):
 # ==========================================
 # POLLING & 24/7 LOOP
 # ==========================================
+def _register_bot_commands_bg():
+    try:
+        bot.set_my_commands([
+            types.BotCommand("start", "Start & quick dashboard"),
+            types.BotCommand("gift", "Redeem a gift code for bonus coins"),
+            types.BotCommand("refer", "Get referral link & earn 50 coins"),
+            types.BotCommand("coins", "Check coin balance & plan"),
+            types.BotCommand("buycoins", "Buy coins via Bkash/Nagad"),
+            types.BotCommand("support", "Contact admin support"),
+            types.BotCommand("stats", "Show session report & accuracy"),
+        ])
+    except Exception as cmd_err:
+        logging.warning(f"Could not register slash commands: {cmd_err}")
+
+
 def start_telegram_polling():
     logging.info("Telegram polling thread started immediately.")
     conflict_wait = 5
@@ -3937,16 +3985,7 @@ def start_telegram_polling():
                 timeout=20,
                 long_polling_timeout=15,
                 skip_pending=False,
-                allowed_updates=[
-                    "message",
-                    "edited_message",
-                    "callback_query",
-                    "my_chat_member",
-                    "chat_member",
-                    "channel_post",
-                    "edited_channel_post",
-                    "chat_join_request",
-                ],
+                allowed_updates=None,
             )
             conflict_wait = 5
         except ApiTelegramException as e:
@@ -4040,22 +4079,10 @@ def run_auto_system():
 
 if __name__ == "__main__":
     reset_webhook_cleanly()
-    try:
-        bot.set_my_commands([
-            types.BotCommand("start", "Start & quick dashboard"),
-            types.BotCommand("gift", "Redeem a gift code for bonus coins"),
-            types.BotCommand("refer", "Get referral link & earn 50 coins"),
-            types.BotCommand("coins", "Check coin balance & plan"),
-            types.BotCommand("buycoins", "Buy coins via Bkash/Nagad"),
-            types.BotCommand("support", "Contact admin support"),
-            types.BotCommand("stats", "Show session report & accuracy"),
-        ])
-    except Exception as cmd_err:
-        logging.warning(f"Could not register slash commands: {cmd_err}")
-
     threading.Thread(target=start_web_server, daemon=True).start()
     threading.Thread(target=start_self_keepalive, daemon=True).start()
     threading.Thread(target=start_telegram_polling, daemon=True).start()
+    threading.Thread(target=_register_bot_commands_bg, daemon=True).start()
 
     while True:
         try:
